@@ -42,7 +42,7 @@ core/
 | **goal 模式** | `/goal <目标>` 设目标后宿主自动续跑(codex ext/goal 语义, 不要 judge)。状态真身是 tui 侧 dict, 每轮末尾注入投影 user 消息(压缩免疫); update_goal(complete/blocked/paused) 申报; 预算 GOAL_MAX_TURNS 耗尽转 paused, 打断/异常轮不续。落盘会话 JSON 顶层 `goal` 键; 优先级: 排队用户文本 > cron > goal |
 | **回合侧账 marks** | Thought/tool 计数是运行时局部变量 → 会话文件顶层 `marks=[{at, thought, tools}]`, at=回合结束时消息条数做对齐锚；锚失配(压缩改写后)静默跳过；老会话文件无 marks |
 | **密钥不入库** | `.env` 不进 git，键清单在 `env.example`（新机 `cp env.example .env` 后填密钥） |
-| **TUI 对齐 Claude Code 观感** | 正文/标题 #d4d4d4, markdown 标题白粗体(覆盖点: `rich.themes.DEFAULT.styles` 单例 + `Style.parse()`，改 DEFAULT_STYLES 字典无效)；thinking 折叠 3 行(SHOW_THINKING 开全量)；轮末摘要行 dim。Win 读键踩坑(getwch 两段扩展键/ctypes restype/ConPTY 喂键诊断)见 docs/troubleshooting.md，`ZANY_TUI_TRACE=路径` 开读键落盘探针 |
+| **TUI 对齐 Claude Code 观感** | 正文/标题 #d4d4d4, markdown 标题白粗体(覆盖点: `rich.themes.DEFAULT.styles` 单例 + `Style.parse()`，改 DEFAULT_STYLES 字典无效)；thinking 折叠 3 行(SHOW_THINKING 开全量)；轮末摘要行 dim。输入区视觉行封顶(终端高-14，只画含光标的尾部窗口)——无标记粘贴(PyCharm/conhost)整段原文进编辑器，帧超屏每键重绘必滚屏=输入框狂闪(2026-11-27)。Win 读键踩坑(getwch 两段扩展键/ctypes restype/ConPTY 喂键诊断)见 docs/troubleshooting.md，`ZANY_TUI_TRACE=路径` 开读键落盘探针 |
 | **插件缝** | `core/plugins/<name>.py` 暴露 `register(workdir)->list[Tool]`，`.env` 的 `ZANY_PLUGINS` 选用、失败降级不崩启动；`ZANY_PLUGINS_RELOAD=1` 每会话重建(先清 pyc)。插件文件只在 develop(master 是纯基座)，develop 配 `ZANY_PLUGINS=browser,peers,restart` |
 | **npm 分发** | PyInstaller onefile 经 npm 裸包 `zany-agent` 分发(平台包 optionalDependencies, codex 同款)；版本单源 pyproject.toml；frozen 路径收口 core/frozen.py(只读 app_root()、可写 data_dir()=~/.zany)；发布走 Actions workflow_dispatch，见 docs/npm-release.md |
 | **风格包** | 常驻行为走 `styles/<name>.md` + `.env` 的 `PROMPT_PACKS` 拼进 SYSTEM_PROMPT(含 task 子代理)——常驻文本不能走 skills 渐进披露，两条通道别混。不做通用 hook 系统，等真实需求再抽 |

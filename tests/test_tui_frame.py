@@ -70,3 +70,25 @@ _txt = ("两帧的框都罩着人（f192 是整个人，f158 是垂手的手臂�
 for r in t._wrap_tail(_txt, 148, 6):
     assert cells(r) <= 148, f"折行后仍超宽: {cells(r)} {r[:30]}"
 print("ok: ambiguous 全宽计入, 帧行终端内不二次折行")
+
+# ---- 2026-11-27 粘贴狂闪回归: 编辑器超屏必须截尾, 帧不得高于终端 ----
+# PyCharm/conhost 无标记粘贴整段原文进编辑器 → 帧高超屏 → 每键重绘必滚屏。
+import re as _re
+import shutil
+h = shutil.get_terminal_size((100, 24)).lines
+t.ed.lines = [f"log line {i}" for i in range(200)]
+t.ed.cy, t.ed.cx = 199, 5
+t._render_frame()
+body = t.term.buf.getvalue().rsplit("\x1b[?2026h", 1)[-1]
+n_rows = body.count("\n") - 1  # 帧体行数(每行一个 \n, 末尾多带一个)
+assert n_rows <= h, f"帧体 {n_rows} 行超过终端 {h} 行, 重绘必滚屏狂闪"
+assert "log line 199" in body, "光标行被截掉, 输入不可见"
+m = _re.search(r"\x1b\[(\d+)A\x1b\[(\d+)G", body)
+assert m, "缺光标定位序列"
+assert int(m.group(1)) <= n_rows, "光标上移量超帧高, 定位错行"
+# 光标移到很上面的旧行: 窗口跟光标走, 上略提示 + 光标行仍在帧内
+t.ed.cy, t.ed.cx = 2, 3
+t._render_frame()
+body2 = t.term.buf.getvalue().rsplit("\x1b[?2026h", 1)[-1]
+assert "上略" in body2 and "log line 2" in body2, "光标上移后窗口没跟上"
+print("ok: 编辑器超屏截尾, 帧不高于终端, 光标可见且定位正确")

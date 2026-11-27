@@ -1073,11 +1073,24 @@ class ZanyTui:
         # ambiguous-wide 终端下 ─ 渲染 2 格, 画 w//2 个保持满宽
         border = "─" * (w // 2 if os.environ.get("ZANY_AMBIGUOUS_WIDE", "") == "1" else w)
         chunks_per_line = [_split_width(l, w - 2) for l in self.ed.lines]
+        cur_line_vis = _split_width(self.ed.lines[self.ed.cy][:self.ed.cx], w - 2)
         rows.append(f"{C_BORDER}{border}{C_RESET}")
+        # 输入区视觉行封顶: 无标记粘贴(PyCharm/conhost)整段原文进编辑器, 帧高超过
+        # 终端高度后每键重绘必滚屏 —— 输入框狂闪的根因。只画含光标的尾部窗口
+        # (claude 同款), 光标定位按窗口内实画行数重算。
+        # ponytail: 预算 14 行按空闲态留给上下边框/工具条/忙区; 忙区在途工具行很多仍可能超
+        cap = max(3, shutil.get_terminal_size((100, 24)).lines - 14)
+        vis: list[str] = []
         for li, chunks in enumerate(chunks_per_line):
             for ci, chunk in enumerate(chunks):
                 mark = f"{C_TEXT}>{C_RESET} " if (li == 0 and ci == 0) else "  "
-                rows.append(f"{mark}{chunk}{C_RESET}")
+                vis.append(f"{mark}{chunk}{C_RESET}")
+        cur_row = sum(len(c) for c in chunks_per_line[:self.ed.cy]) + len(cur_line_vis) - 1
+        start = max(0, min(len(vis) - cap, cur_row))
+        end = min(len(vis), start + cap)
+        if start:
+            rows.append(f"{C_DIM}… 上略 {start} 行{C_RESET}")
+        rows += vis[start:end]
         rows.append(f"{C_BORDER}{border}{C_RESET}")
         # 工具条
         if self._exit_pending and time.monotonic() - self._exit_pending <= EXIT_WINDOW:
@@ -1107,12 +1120,9 @@ class ZanyTui:
         body = "\n".join(rows) + "\n"
         if self.term.vt:
             # 光标逻辑位(cy,cx) → 视觉行: 贪心折行对前缀一致, 用前缀折行数定位
-            pre = _split_width(self.ed.lines[self.ed.cy][:self.ed.cx], w - 2)
-            row_in = len(pre) - 1
-            rows_below = sum(len(c) for c in chunks_per_line[self.ed.cy + 1:]) \
-                + len(chunks_per_line[self.ed.cy]) - 1 - row_in + 2  # 后续输入行 + 底边线 + 工具条
-            up = rows_below + 1  # 帧尾写完带 \n(光标在工具条下一空行)
-            col = 2 + cells(pre[-1])  # "> " 前缀 2 格
+            row_in = len(cur_line_vis) - 1
+            up = end - 1 - cur_row + 3  # 窗口内光标下方编辑行 + 底边线 + 工具条 + 帧尾空行
+            col = 2 + cells(cur_line_vis[-1])  # "> " 前缀 2 格
             self._park_down = up  # 下次擦帧先原路下移回来, 防重绘整体上浮
             self.term.write(
                 f"{ESC}[?2026h{ESC}[?25l" + erase + body
