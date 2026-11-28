@@ -327,7 +327,13 @@ def _kill_tree(p: subprocess.Popen) -> None:
 
     只 killpg 不够: GNU timeout/setsid 类会自立进程组躲过整组击杀(实测
     `timeout 60 ffmpeg ...` 超时后 timeout+ffmpeg 成孤儿攥住输出管道, 把
-    收尾 communicate() 永久挂死), 但同会话 SID 不变 —— 按 SID 扫 /proc 全灭。"""
+    收尾 communicate() 永久挂死), 但同会话 SID 不变 —— 按 SID 扫 /proc 全灭。
+
+    Windows 无 os.getsid//proc, 走平台原生 taskkill /T(父+子孙全杀, best-effort)。"""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"],
+                       capture_output=True)  # 进程已消失时非零退出, 无所谓
+        return
     try:
         sid = os.getsid(p.pid)
     except ProcessLookupError:
