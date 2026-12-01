@@ -310,6 +310,19 @@ def cells(s: str) -> int:
     return n
 
 
+def _term_width() -> int:
+    """终端宽度: 问 stdin 这个 tty(与 setup() 的 VT 判定同源)。不走
+    shutil.get_terminal_size —— 它先信 COLUMNS 环境变量、stdout 非终端时退
+    固定值, 帧按错宽画 → 帧行被真终端二次折行 → 帧高失配 → 擦帧欠擦,
+    忙时残帧每秒刷屏(2026-11-16 ambiguous 之后的二犯, 模拟器复现定位)。"""
+    for f in (sys.stdin, getattr(sys, "__stdout__", None)):
+        try:
+            return os.get_terminal_size(f.fileno()).columns
+        except Exception:
+            continue
+    return 100
+
+
 def _split_width(s: str, width: int) -> list[str]:
     """按显示宽贪心折行(CJK 双宽), 空串返 [""]。输入区把逻辑行折成视觉行用。"""
     if s == "":
@@ -904,7 +917,7 @@ class ZanyTui:
         self.sess_path = None
         self.resume_id = resume_id
         self.term = term or Term()
-        self.console = console or Console()
+        self.console = console or Console(width=_term_width())
         self.busy = False
         self._exit_pending = 0.0
         self._interrupt_pending = False
@@ -1040,7 +1053,7 @@ class ZanyTui:
         return rows[-max_rows:]
 
     def _render_frame(self) -> None:
-        w = shutil.get_terminal_size((100, 24)).columns
+        w = _term_width()
         rows: list[str] = []
         with self._seg_lock:
             think, text = self._seg["think"], self._seg["text"]
@@ -1071,7 +1084,8 @@ class ZanyTui:
             rows.append(f"{C_DIM}↑↓ 选择 · 回车恢复 · esc 取消{C_RESET}")
         # 输入区: 上下两条线无侧边(claude 同款), 逻辑行按宽折成视觉行
         # ambiguous-wide 终端下 ─ 渲染 2 格, 画 w//2 个保持满宽
-        border = "─" * (w // 2 if os.environ.get("ZANY_AMBIGUOUS_WIDE", "") == "1" else w)
+        # 末列不顶满: 整宽行在立即换行型终端会被折成两行, 帧高失配又欠擦
+        border = "─" * ((w // 2 if os.environ.get("ZANY_AMBIGUOUS_WIDE", "") == "1" else w) - 1)
         chunks_per_line = [_split_width(l, w - 2) for l in self.ed.lines]
         cur_line_vis = _split_width(self.ed.lines[self.ed.cy][:self.ed.cx], w - 2)
         rows.append(f"{C_BORDER}{border}{C_RESET}")
