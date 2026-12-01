@@ -327,7 +327,13 @@ def _kill_tree(p: subprocess.Popen) -> None:
 
     只 killpg 不够: GNU timeout/setsid 类会自立进程组躲过整组击杀(实测
     `timeout 60 ffmpeg ...` 超时后 timeout+ffmpeg 成孤儿攥住输出管道, 把
-    收尾 communicate() 永久挂死), 但同会话 SID 不变 —— 按 SID 扫 /proc 全灭。"""
+    收尾 communicate() 永久挂死), 但同会话 SID 不变 —— 按 SID 扫 /proc 全灭。
+
+    Windows 无 os.getsid//proc, 走平台原生 taskkill /T(父+子孙全杀, best-effort)。"""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"],
+                       capture_output=True)  # 进程已消失时非零退出, 无所谓
+        return
     try:
         sid = os.getsid(p.pid)
     except ProcessLookupError:
@@ -364,10 +370,18 @@ def _execute_tool(workdir, ledger) -> Tool:
             out, err = p.communicate(timeout=t)
         except subprocess.TimeoutExpired:
             _kill_tree(p)
-            out, err = p.communicate()  # 收尸, 保住超时前已产出的输出
+            try:
+                out, err = p.communicate(timeout=5)  # 收尸, 保住超时前已产出的输出
+            except subprocess.TimeoutExpired:
+                # ponytail: 管道被没死干净的进程(脚本拉起的常驻服务/僵死 powershell)捏住时
+                # 5s 收不回就放弃, 不然工具线程陪葬到用户按 ctrl+c(2026-11-30 实测挂 540s)
+                out, err = "", ""
+                stuck = "(输出管道未收回: 可能有常驻子进程仍持有管道)"
+            else:
+                stuck = ""
             partial = _truncate(((out or "") + (("\n[stderr] " + err) if err else "")).strip())
-            return f"错误: 命令超时(>{t}s), 已 kill 整棵进程树。\n[超时前的输出]\n{partial}" if partial else \
-                f"错误: 命令超时(>{t}s), 已 kill 整棵进程树(无输出)"
+            return f"错误: 命令超时(>{t}s), 已 kill 整棵进程树{stuck}。\n[超时前的输出]\n{partial}" if partial else \
+                f"错误: 命令超时(>{t}s), 已 kill 整棵进程树{stuck}(无输出)"
         text = (out or "") + (("\n[stderr] " + err) if err else "")
         text = (text.strip() or "(无输出)") + (f"\n[exit {p.returncode}]" if p.returncode else "")
         n = ledger.see_exec(command)

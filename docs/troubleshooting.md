@@ -89,3 +89,13 @@
 **决策**(用户拍板, 2026-11-18): **不修**。scloud 场景能用, 残影不影响功能。若将来要修, 两条路: ① `.env` 开关(如 ZANY_AMBIGUOUS_WIDE=1)切 A 区口径含 box drawing + 边框画 w//2 个 ─, 一份二进制通吃两类终端, 10 行内改完; ② 学 claude 重构活动区渲染(自折行 + 物理行记账), 根治但大动。宽度口径的原则两边一致: 宁可高估(高估只费几格), 低估必破帧。
 
 **规避**: scloud 终端字体切成纯英文等宽字体(Consolas/JetBrains Mono), ambiguous 字符回落半宽渲染, 残影消失 —— 反向验证了根因。
+
+## 2026-11-30 execute 超时后挂死 540s 到用户 ctrl+c（超时收尸本身无界）
+
+**现象**: agent 跑重启服务脚本(内部 Get-CimInstance 查进程)，`execute timeout=180` 超时后工具不返回，spinner 挂到 540s 用户按 ctrl+c；工具结果显示"用户按了 ctrl+c"而非超时，误导排查方向。脚本实际在僵死后继续跑完（服务已重启成功）。
+
+**根因**: 超时路径 `taskkill /T /F` 杀掉 cmd 树成功，但 powershell 卡在不可警告的内核调用(WMI 停滞，同晚 R6016 线程创建失败佐证资源紧张)成了 taskkill 收不掉的僵屍，仍拄着 exec 管道；收尾的第二次 `p.communicate()` **无超时**，永久阻塞。同理成立的面还有：脚本自身拉起的常驻进程拄管道、`cmd start /b` 全量继承句柄等——进程死了≠管道关了。
+
+**修复**: 收尾也限 5s(`communicate(timeout=5)`)，收不回就放弃并在超时文本标注"(输出管道未收回: 可能有常驻子进程仍持有管道)"，让模型下一步自查服务状态而不是无限等。复现/回归: `tests/test_exec_pipe_holder.py`(cmd `start /b` 孙进程拄管道 25s，旧代码陪葬 25s，新代码 ~8s 返回)。
+
+**排查手记**: 管道拄住面验证过两则——① PowerShell `Start-Process` 不带 `-RedirectStandardOutput` 走 ShellExecuteEx，不继承句柄，不是泄漏源；② cmd 的 `start /b` 全量继承，是标准复现手段。另：Windows PID 会复用，"进程存在"不等于"还是当初那个进程"，确认身份要校验启动时间/命令行。
