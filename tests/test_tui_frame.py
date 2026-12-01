@@ -92,3 +92,36 @@ t._render_frame()
 body2 = t.term.buf.getvalue().rsplit("\x1b[?2026h", 1)[-1]
 assert "上略" in body2 and "log line 2" in body2, "光标上移后窗口没跟上"
 print("ok: 编辑器超屏截尾, 帧不高于终端, 光标可见且定位正确")
+# ---- 2026-11-24 残帧刷屏二犯: 帧宽必须问 stdin tty, 不许信 COLUMNS/stdout ----
+# shutil.get_terminal_size 先信 COLUMNS 环境变量、stdout 非终端时退固定值;
+# web 终端/套壳里两者都可能是错值 → 帧按错宽画 → 行被真终端二次折行 →
+# 帧高失配 → 擦帧欠擦 → 忙时每秒把在途工具行漏进滚动区。
+import os as _os  # noqa: E402
+from core.tui import _term_width  # noqa: E402
+
+_os.environ["COLUMNS"] = "123"  # 干许项: 老逻辑会拿它当真
+_real_gts = _os.get_terminal_size
+_os.get_terminal_size = lambda *a, **k: (_ for _ in ()).throw(OSError())  # ioctl 全拿不到
+assert _term_width() == 100, f"两路 ioctl 不可用应退 100, 实际 {_term_width()}"
+_os.get_terminal_size = lambda *a, **k: _os.terminal_size((88, 24))
+assert _term_width() == 88, f"应问 tty 得 88, 实际 {_term_width()}"
+del _os.environ["COLUMNS"]
+print("ok: 帧宽与 COLUMNS 环境变量脱钩")
+
+# 帧行永不顶满终端宽(立即换行型终端整宽行会被折成两行 → 帧高失配)
+import re as _re  # noqa: E402
+import time as _time  # noqa: E402
+
+t2 = make_tui()
+t2.busy = True
+t2._turn_t0 = _time.monotonic()
+t2._inflight["x"] = ("execute", {"command": "timeout 90 sshpass -p 'VM@sinovatio1' ssh root@pod '重启完成，pod 里验证工具层实际解析'"})
+t2._render_frame()
+w_now = _term_width()  # 测试进程 stdin 可能是真终端, 宽度以实测为准
+body = t2.term.buf.getvalue()
+vis_rows = [_re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", ln) for ln in body.split("\n")]
+for vr in vis_rows:
+    assert cells(vr) <= w_now - 1, f"帧行顶满/超宽(会折行→欠擦): {cells(vr)} {vr[:40]!r}"
+assert "─" * w_now not in body, "边框行顶满终端宽, 立即换行型终端会被折成两行"
+assert "─" * (w_now - 1) in body, "边框行没画出来?"
+print("ok: 帧行全部 < 终端宽, 边框不顶满")

@@ -310,6 +310,19 @@ def cells(s: str) -> int:
     return n
 
 
+def _term_width() -> int:
+    """终端宽度: 问 stdin 这个 tty(与 setup() 的 VT 判定同源)。不走
+    shutil.get_terminal_size —— 它先信 COLUMNS 环境变量、stdout 非终端时退
+    固定值, 帧按错宽画 → 帧行被真终端二次折行 → 帧高失配 → 擦帧欠擦,
+    忙时残帧每秒刷屏(2026-11-16 ambiguous 之后的二犯, 模拟器复现定位)。"""
+    for f in (sys.stdin, getattr(sys, "__stdout__", None)):
+        try:
+            return os.get_terminal_size(f.fileno()).columns
+        except Exception:
+            continue
+    return 100
+
+
 def _split_width(s: str, width: int) -> list[str]:
     """按显示宽贪心折行(CJK 双宽), 空串返 [""]。输入区把逻辑行折成视觉行用。"""
     if s == "":
@@ -904,7 +917,7 @@ class ZanyTui:
         self.sess_path = None
         self.resume_id = resume_id
         self.term = term or Term()
-        self.console = console or Console()
+        self.console = console or Console(width=_term_width())
         self.busy = False
         self._exit_pending = 0.0
         self._interrupt_pending = False
@@ -1040,7 +1053,7 @@ class ZanyTui:
         return rows[-max_rows:]
 
     def _render_frame(self) -> None:
-        w = shutil.get_terminal_size((100, 24)).columns
+        w = _term_width()
         rows: list[str] = []
         with self._seg_lock:
             think, text = self._seg["think"], self._seg["text"]
@@ -1071,7 +1084,8 @@ class ZanyTui:
             rows.append(f"{C_DIM}↑↓ 选择 · 回车恢复 · esc 取消{C_RESET}")
         # 输入区: 上下两条线无侧边(claude 同款), 逻辑行按宽折成视觉行
         # ambiguous-wide 终端下 ─ 渲染 2 格, 画 w//2 个保持满宽
-        border = "─" * (w // 2 if os.environ.get("ZANY_AMBIGUOUS_WIDE", "") == "1" else w)
+        # 末列不顶满: 整宽行在立即换行型终端会被折成两行, 帧高失配又欠擦
+        border = "─" * ((w // 2 if os.environ.get("ZANY_AMBIGUOUS_WIDE", "") == "1" else w) - 1)
         chunks_per_line = [_split_width(l, w - 2) for l in self.ed.lines]
         cur_line_vis = _split_width(self.ed.lines[self.ed.cy][:self.ed.cx], w - 2)
         rows.append(f"{C_BORDER}{border}{C_RESET}")
@@ -1384,7 +1398,7 @@ class ZanyTui:
                 with self._sess_lock:
                     save_session(self.sess_path, self.state["messages"], self.agent.usage,
                                  self.state["marks"], self.workdir, goal=self.state.get("goal"),
-                                 title=self.state["title"])
+                                 title=self.state["title"], archive=self.agent.archive)
             self.log_write(f"[cyan]📝 已命名: {self.state['title']}[/cyan]")
             return
         if text.lower().startswith("/goal"):
@@ -1492,7 +1506,7 @@ class ZanyTui:
             with self._sess_lock:
                 save_session(self.sess_path, self.state["messages"], self.agent.usage,
                              self.state["marks"], self.workdir, goal=self.state["goal"],
-                             title=self.state.get("title"))
+                             title=self.state.get("title"), archive=self.agent.archive)
         except Exception as e:
             q.put(("line", f"[dim](会话保存失败: {e})[/dim]"))
         self._maybe_auto_title()
@@ -1590,6 +1604,7 @@ class ZanyTui:
         self.sess_path = None
         self.agent.usage = {"input": 0, "output": 0, "calls": 0}
         self.agent._last_prompt_tokens = None
+        self.agent.archive = []  # 新对话不背上一场的压缩原文档案
         self._last_tin = 0
         self._erase_frame()
         self.console.print("[dim](新对话, 下轮落盘另起新会话)[/dim]")
@@ -1602,6 +1617,7 @@ class ZanyTui:
         self.state["messages"] = data["messages"]
         self.state["marks"] = data.get("marks", []) or []
         self.state["title"] = data.get("title")
+        self.agent.archive = data.get("archive") or []  # 压缩原文档案接回(旧文件无此键)
         g = data.get("goal")
         self.state["goal"] = g
         if g:
@@ -1695,7 +1711,7 @@ class ZanyTui:
                         self.state["title"] = title
                         save_session(self.sess_path, self.state["messages"], self.agent.usage,
                                      self.state["marks"], self.workdir, goal=self.state.get("goal"),
-                                     title=title)
+                                     title=title, archive=self.agent.archive)
             except Exception:
                 pass  # ponytail: 标题纯 UI 增强, 失败静默; hermes 会报错上屏, 我们不值当
 
@@ -1753,6 +1769,7 @@ def _headless(argv: list[str]) -> None:
         if sess_path.exists():
             data = load_session_data(sess_path)
             messages = data["messages"]
+            agent.archive = data.get("archive") or []
             if data.get("usage"):
                 agent.restore(data["usage"])
             print(f"(接着会话 {sess_path.stem}, 已有 {len(messages)} 条)", file=sys.stderr)
@@ -1772,7 +1789,7 @@ def _headless(argv: list[str]) -> None:
     print(text_of(messages[-1]))
     if sess_path is None:
         sess_path = new_session_file(workdir)
-    save_session(sess_path, messages, agent.usage, workdir=workdir)
+    save_session(sess_path, messages, agent.usage, workdir=workdir, archive=agent.archive)
     u = agent.usage
     print(f"(tokens: in {u['input']:,} / out {u['output']:,}, {u['calls']} calls)", file=sys.stderr)
     print(f"(session: {sess_path.stem})", file=sys.stderr)

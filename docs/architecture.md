@@ -244,10 +244,20 @@ def maybe_summarize(model, messages, prompt_tokens=None,
 - **切分点保护**:截断点不能落在"工具调用对"中间 —— 如果切分点把 tool_result
   切到摘要区、tool_use 留在保留区,API 直接报孤儿结果错误。所以切分点向后滑动
   到非 tool_result 开头的消息为止。
+- **split-turn(pi 同款)**:切点落在回合中间时(保留区首条是 assistant),"本回合
+  切点前段"单独用小 prompt 再摘要一次拼在主摘要后 —— 保住"这轮干到哪"的现场
+  感,长任务回合被腰斩后不丢进度;切点在回合起点/整个 stale 就是一个回合时跳过,
+  零额外开销;前段摘要失败只降级不连累主摘要。
 - **保留尾部**:最近 20 条原样保留(正在进行的任务现场),更早的压成一条 user
   消息。
+- **原文档案(方案 A,docs/compaction-plan.md)**:被摘要替换掉的原消息不丢,
+  由 loop 追加进 `agent.archive` 随会话落盘(文件顶层 `archive` 键,旧文件缺 key
+  补空)。messages 模型可见行为零变化,archive 只写不读(迭代更新仍喂上次摘要,
+  不喂全量,否则摘要调用自己变 120k 请求);重蒸馏入口等摘要劣化实锤再建。
 - **一维化**:喂给摘要模型前把 content blocks 拍平 —— thinking 块丢弃、image 标记
-  占位、tool_use 只留名字、tool_result 留前 500 字,否则摘要请求本身可能超上下文。
+  占位、tool_use 只留名字、tool_result 保头 400+保尾 300(错误在头部、结论/新
+  输出在尾部,单头截断会把摘要 prompt 要求保留的报错原文砍掉),否则摘要请求
+  本身可能超上下文。
 
 ### 6.2.1 摘要 prompt:结构化 + 迭代更新(学 pi/ hermes)
 
@@ -263,6 +273,11 @@ def maybe_summarize(model, messages, prompt_tokens=None,
   保尾** —— 它们上次没被摘要过,不给就丢);指示模型 PRESERVE 仍然成立的信息、
   ADD/UPDATE 新进展。避免全量重写把旧摘要细节流失(改写式的固有风险,靠迭代
   对冲)。首次压缩走全量提炼。
+- **文件清单追加**(pi compaction 的 read/modified-files):摘要正文后机械追加
+  `## Read/Modified Files` 节 —— 从 stale 的 tool_use 提取 read_file/write_file/
+  edit_file 的 path(read 排除被改过的),不让摘要模型写,精确路径零流失;
+  迭代更新时解析上次清单合并携带(跨压缩累积)。标记串 `_FILE_SECTION`
+  兼做解析锚点(rfind 取机器追加的最后一份,不怕模型仿写)。
 
 ### 6.3 防抖与熔断(loop._compact_step)
 

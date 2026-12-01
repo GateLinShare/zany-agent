@@ -90,6 +90,8 @@
 
 **规避**: scloud 终端字体切成纯英文等宽字体(Consolas/JetBrains Mono), ambiguous 字符回落半宽渲染, 残影消失 —— 反向验证了根因。
 
+**附带发现(同日, 与 zany 无关)**: scloud web 终端下中文标点双写(一个变两个), 汉字/英文标点正常。实测 bash 提示符下同样双写 —— 是终端前端(xterm.js)对输入法直通键(中文标点不经 composition 缓冲)的 keydown+composition 双投递, 任何程序都会中。zany 读键是纯字节流解析, 收到即显示, 不背锅。规避: 中文标点改英文模式打, 或不在这终端打进文标点。
+
 ## 2026-11-30 execute 超时后挂死 540s 到用户 ctrl+c（超时收尸本身无界）
 
 **现象**: agent 跑重启服务脚本(内部 Get-CimInstance 查进程)，`execute timeout=180` 超时后工具不返回，spinner 挂到 540s 用户按 ctrl+c；工具结果显示"用户按了 ctrl+c"而非超时，误导排查方向。脚本实际在僵死后继续跑完（服务已重启成功）。
