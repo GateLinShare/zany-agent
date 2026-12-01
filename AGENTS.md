@@ -16,7 +16,7 @@ core/
   model.py        模型薄封装:裸 httpx 直调 /v1/messages + 手解 SSE(不引 anthropic SDK——导入重, Windows 冷启动 6s→0.4s)
   tools.py        Tool 统一形态 + 五内置工具(ls/read_file/write_file/edit_file/execute)
   goal.py         goal 模式:续跑投影 prompt + update_goal 工具(状态真身在 tui)
-  subcore/agent.py     task 子代理(递归在构造处掐死)
+  subagent.py          task 子代理工具(make_task_tool, 递归在构造处掐死)
   summarize.py    上下文压缩(改写式, 窗口×比例触发默认 120k, 保尾 20 条)
   sessions.py     会话持久化:Anthropic 原生 dict 直接 JSON 落盘
   mcp_loader.py   MCP 工具加载(单次连接即用即走; 不能叫 mcp.py——会撞 mcp SDK 包名,

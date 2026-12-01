@@ -11,13 +11,13 @@ core/
   tui.py          UI 层:claude 式 TUI(2026-11-09 tui2 转正)/ 会话恢复 / cron / 无头模式(-p)
   agent.py        组装层:.env + SYSTEM_PROMPT + 风格包(prompt_packs) + build_agent(workdir)
   cron_jobs.py    cron 定时任务:调度线程只入队,主循环消费后当普通输入跑一轮
-  loop.py         ★ agent loop:流式聚合 → 派发工具 → 回填 → 循环(约 320 行)
+  loop.py         ★ agent loop:流式聚合 → 派发工具 → 回填 → 循环 + 压缩/超限兜底(约 430 行)
   model.py        模型薄封装:裸 httpx 直调 /v1/messages + 手解 SSE(不引 anthropic SDK——导入重, Windows 冷启动 6s→0.4s); 流式转发/非流式补全(压缩用)
   tools.py        Tool 统一形态 + 五内置工具(ls/read_file/write_file/edit_file/execute)
-  subcore/agent.py  task 子代理(递归在构造处掐死)
-  summarize.py    上下文压缩(改写式)
-  sessions.py     会话持久化:Anthropic 原生 dict 直接 JSON 落盘
-  mcp.py          MCP 工具加载(单次连接即用即走)
+  subagent.py     task 子代理工具(make_task_tool, 递归在构造处掐死)
+  summarize.py    上下文压缩(改写式):摘要改写 messages, 原文交 loop 归档进会话 archive 键
+  sessions.py     会话持久化:Anthropic 原生 dict 直接 JSON 落盘(顶层扩展键 title/marks/goal/archive)
+  mcp_loader.py   MCP 工具加载(单次连接即用即走)
   skills.py       skills 清单注入 system prompt(渐进披露)
   goal.py         goal 模式:续跑投影 prompt + update_goal 工具(状态真身在 tui)
   plugins/        能力插件 loader:core/plugins/<name>.py 暴露 register(workdir)->list[Tool]
@@ -84,7 +84,7 @@ def _run(self, messages):                    # stream() 包装:清残留打断�
 
 整个 agent 的本质就这么大:**调模型 → 有工具调用就执行并把结果作为 user 消息回填 →
 再调模型**,直到模型不再要求调用工具。所谓"框架"里神秘的 ReAct / tool-loop 核心就是
-这 20 行,其余全是工程细节(循环本体约 320 行)。
+这 20 行,其余全是工程细节(循环本体约 430 行)。
 
 ### 3.2 事件解耦
 
@@ -189,7 +189,7 @@ class Tool:
    后由 `loop.reset_tool_ledger()` 清空**(摘要会改写掉旧 read 结果,去重
    stub 那时会说谎)。
 
-### 4.4 task 子代理(core/subcore/agent.py)
+### 4.4 task 子代理工具(core/subagent.py)
 
 `make_task_tool()` 把"再建一个 Agent 实例"本身包装成工具:
 
@@ -231,7 +231,7 @@ checkpointer。改写式的结果天然就在 messages 里,落盘/恢复零额�
 def maybe_summarize(model, messages, prompt_tokens=None,
                     trigger_tokens=TRIGGER_TOKENS, keep=20):
     ...
-    return (是否压缩, 判定用token, 压缩前est, 压缩后est)
+    return (是否压缩, 判定用token, 压缩前est, 压缩后est, stale)
 ```
 
 - **触发点 = 窗口上限 × 比例**:`.env` 可配,默认 `200000 × 0.6 = 120k`
@@ -285,6 +285,11 @@ def maybe_summarize(model, messages, prompt_tokens=None,
   对比必须同口径(est vs est),真实值和 est 差一个 system+tools 的量,不能混比。
 - **熔断**(hermes 600s 冷却的简化):摘要 LLM 失败一次就停用本会话自动压缩,
   防每轮重试拖垮对话;失败不炸轮次(错误即文本),发 `compact_error` 事件。
+- **超限强压兜底**(hermes overflow error handler 语义):单轮暴涨(如 200k 字符
+  工具结果回填)会让 preflight 的"上次真实 tokens"低估本次请求,压缩不触发 →
+  API 直接 413/超长 400,且历史不变重试永远 400 死锁。识别 overflow 类错误后
+  强制压缩一次再重试(run 内限一次防循环烧钱);摘要调用自身也超限则放弃并抛
+  原始错误。强压路径同样把 stale 追加进 archive,原文不丢。
 
 ## 7. MCP(core/mcp_loader.py)
 
@@ -309,7 +314,9 @@ BaseException(防吞 Ctrl-C);工具名带 `mcp__<server>__<tool>` 前缀(pi/herm
   - `marks`:`[{at, thought, tools}]` 回合侧账本 —— Thought/tool 计数是运行时局部
     变量,Anthropic 消息里没有;`at` = 回合结束时的消息条数做对齐锚,恢复回放按回合
     分组对齐,锚失配(压缩改写后)静默跳过;老会话文件无 marks;
-  - `goal`:goal 模式状态(见 §9.4),`/resume` 捡回。
+  - `goal`:goal 模式状态(见 §9.4),`/resume` 捡回;
+  - `archive`:历次压缩被摘要替换掉的原消息(含旧摘要消息本身),只写不读 —— 压缩
+    是搬家而非删除,原文随会话留档可回溯/重蒸馏(见 §6.2);旧会话文件缺 key 读空。
 - `/resume`(TUI 内嵌高亮行弹层:↑↓ 选、回车恢复、esc 取消)/ `core/tui.py -r [id]`
   列出最近 10 个会话(按 mtime 排序),恢复后**原地续写原文件**;`-r` 不带 id =
   最近活跃会话。
@@ -415,6 +422,6 @@ skills 全局/用户级目录照常生效(styles 随包分发)。源码里所有
 
 ## 12. 一句话总结
 
-协议只有一套(Anthropic 原生消息),循环只有一个(280 行的 `stream()`),
+协议只有一套(Anthropic 原生消息),循环只有一个(约 430 行的 `stream()`),
 工具只有一种形态(Tool dataclass)。框架消失后,agent 的全部复杂度 —— 聚合、
 派发、回填、压缩、打断、记账 —— 都是看得见摸得着的普通 Python。
