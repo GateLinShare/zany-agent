@@ -37,6 +37,7 @@ def save_session(
     workdir: str = "",
     goal: dict | None = None,
     title: str | None = None,
+    archive: list | None = None,
 ) -> None:
     path.parent.mkdir(exist_ok=True)
     data = {
@@ -44,6 +45,10 @@ def save_session(
         "workdir": str(Path(workdir)) if workdir else "",  # 归属审计: 会话跑在哪个工作目录
         "messages": messages,
     }
+    if archive:
+        # 压缩原文档案(docs/compaction-plan.md 方案 A): 被摘要替换掉的原消息流水,
+        # 顶层平铺不进 messages —— 模型上下文零变化, 原文可回溯/可重蒸馏
+        data["archive"] = archive
     if usage:
         data["usage"] = usage  # session 级 token 累计(hermes sessions 表语义)
     if marks:

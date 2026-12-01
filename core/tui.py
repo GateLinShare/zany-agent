@@ -1398,7 +1398,7 @@ class ZanyTui:
                 with self._sess_lock:
                     save_session(self.sess_path, self.state["messages"], self.agent.usage,
                                  self.state["marks"], self.workdir, goal=self.state.get("goal"),
-                                 title=self.state["title"])
+                                 title=self.state["title"], archive=self.agent.archive)
             self.log_write(f"[cyan]📝 已命名: {self.state['title']}[/cyan]")
             return
         if text.lower().startswith("/goal"):
@@ -1506,7 +1506,7 @@ class ZanyTui:
             with self._sess_lock:
                 save_session(self.sess_path, self.state["messages"], self.agent.usage,
                              self.state["marks"], self.workdir, goal=self.state["goal"],
-                             title=self.state.get("title"))
+                             title=self.state.get("title"), archive=self.agent.archive)
         except Exception as e:
             q.put(("line", f"[dim](会话保存失败: {e})[/dim]"))
         self._maybe_auto_title()
@@ -1604,6 +1604,7 @@ class ZanyTui:
         self.sess_path = None
         self.agent.usage = {"input": 0, "output": 0, "calls": 0}
         self.agent._last_prompt_tokens = None
+        self.agent.archive = []  # 新对话不背上一场的压缩原文档案
         self._last_tin = 0
         self._erase_frame()
         self.console.print("[dim](新对话, 下轮落盘另起新会话)[/dim]")
@@ -1616,6 +1617,7 @@ class ZanyTui:
         self.state["messages"] = data["messages"]
         self.state["marks"] = data.get("marks", []) or []
         self.state["title"] = data.get("title")
+        self.agent.archive = data.get("archive") or []  # 压缩原文档案接回(旧文件无此键)
         g = data.get("goal")
         self.state["goal"] = g
         if g:
@@ -1709,7 +1711,7 @@ class ZanyTui:
                         self.state["title"] = title
                         save_session(self.sess_path, self.state["messages"], self.agent.usage,
                                      self.state["marks"], self.workdir, goal=self.state.get("goal"),
-                                     title=title)
+                                     title=title, archive=self.agent.archive)
             except Exception:
                 pass  # ponytail: 标题纯 UI 增强, 失败静默; hermes 会报错上屏, 我们不值当
 
@@ -1767,6 +1769,7 @@ def _headless(argv: list[str]) -> None:
         if sess_path.exists():
             data = load_session_data(sess_path)
             messages = data["messages"]
+            agent.archive = data.get("archive") or []
             if data.get("usage"):
                 agent.restore(data["usage"])
             print(f"(接着会话 {sess_path.stem}, 已有 {len(messages)} 条)", file=sys.stderr)
@@ -1786,7 +1789,7 @@ def _headless(argv: list[str]) -> None:
     print(text_of(messages[-1]))
     if sess_path is None:
         sess_path = new_session_file(workdir)
-    save_session(sess_path, messages, agent.usage, workdir=workdir)
+    save_session(sess_path, messages, agent.usage, workdir=workdir, archive=agent.archive)
     u = agent.usage
     print(f"(tokens: in {u['input']:,} / out {u['output']:,}, {u['calls']} calls)", file=sys.stderr)
     print(f"(session: {sess_path.stem})", file=sys.stderr)
