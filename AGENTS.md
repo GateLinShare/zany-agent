@@ -16,7 +16,7 @@ core/
   model.py        模型薄封装:裸 httpx 直调 /v1/messages + 手解 SSE(不引 anthropic SDK——导入重, Windows 冷启动 6s→0.4s)
   tools.py        Tool 统一形态 + 五内置工具(ls/read_file/write_file/edit_file/execute)
   goal.py         goal 模式:续跑投影 prompt + update_goal 工具(状态真身在 tui)
-  subcore/agent.py     task 子代理(递归在构造处掐死)
+  subagent.py          task 子代理工具(make_task_tool, 递归在构造处掐死)
   summarize.py    上下文压缩(改写式, 窗口×比例触发默认 120k, 保尾 20 条)
   sessions.py     会话持久化:Anthropic 原生 dict 直接 JSON 落盘
   mcp_loader.py   MCP 工具加载(单次连接即用即走; 不能叫 mcp.py——会撞 mcp SDK 包名,
@@ -43,7 +43,7 @@ core/
 | **回合侧账 marks** | Thought/tool 计数是运行时局部变量 → 会话文件顶层 `marks=[{at, thought, tools}]`, at=回合结束时消息条数做对齐锚；锚失配(压缩改写后)静默跳过；老会话文件无 marks |
 | **密钥不入库** | `.env` 不进 git，键清单在 `env.example`（新机 `cp env.example .env` 后填密钥） |
 | **TUI 对齐 Claude Code 观感** | 正文/标题 #d4d4d4, markdown 标题白粗体(覆盖点: `rich.themes.DEFAULT.styles` 单例 + `Style.parse()`，改 DEFAULT_STYLES 字典无效)；thinking 折叠 3 行(SHOW_THINKING 开全量)；轮末摘要行 dim。输入区视觉行封顶(终端高-14，只画含光标的尾部窗口)——无标记粘贴(PyCharm/conhost)整段原文进编辑器，帧超屏每键重绘必滚屏=输入框狂闪(2026-11-27)。Win 读键踩坑(getwch 两段扩展键/ctypes restype/ConPTY 喂键诊断)见 docs/troubleshooting.md，`ZANY_TUI_TRACE=路径` 开读键落盘探针 |
-| **插件缝** | `core/plugins/<name>.py` 暴露 `register(workdir)->list[Tool]`，`.env` 的 `ZANY_PLUGINS` 选用、失败降级不崩启动；`ZANY_PLUGINS_RELOAD=1` 每会话重建(先清 pyc)。插件文件只在 develop(master 是纯基座)，develop 配 `ZANY_PLUGINS=browser,peers,restart` |
+| **插件缝** | `core/plugins/<name>.py` 暴露 `register(workdir)->list[Tool]`，`.env` 的 `ZANY_PLUGINS` 选用、失败降级不崩启动；`ZANY_PLUGINS_RELOAD=1` 每会话重建(先清 pyc)。可选 `attach(agent)` 在 build_agent 后拿引用/挂事件监听(`Agent.listeners`, stream 每事件同步回调, 约定零耗时)。worklog 是首个进 master 的插件(留痕, docs/worklog-plugin.md)；browser/peers/restart 只在 develop，develop 配 `ZANY_PLUGINS=browser,peers,restart,worklog` |
 | **npm 分发** | PyInstaller onefile 经 npm 裸包 `zany-agent` 分发(平台包 optionalDependencies, codex 同款)；版本单源 pyproject.toml；frozen 路径收口 core/frozen.py(只读 app_root()、可写 data_dir()=~/.zany)；发布走 Actions workflow_dispatch，见 docs/npm-release.md |
 | **风格包** | 常驻行为走 `styles/<name>.md` + `.env` 的 `PROMPT_PACKS` 拼进 SYSTEM_PROMPT(含 task 子代理)——常驻文本不能走 skills 渐进披露，两条通道别混。不做通用 hook 系统，等真实需求再抽 |
 

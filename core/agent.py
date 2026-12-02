@@ -60,7 +60,7 @@ from core.loop import Agent, user_memory_path
 from core.mcp_loader import load_mcp_tools
 from core.messages import text_of  # noqa: F401  (tui/eval 从这取)
 from core.model import ChatModel, make_client
-from core.plugins import load_plugins
+from core.plugins import attach_plugins, load_plugins
 from core.skills import skill_section
 from core.subagent import make_task_tool
 from core.tools import builtin_tools
@@ -112,8 +112,10 @@ def build_agent(workdir: str, with_mcp: bool = True):
     interrupt_flag: dict = {}  # 主/子代理共享打断标志(见 core/subagent.py)
     tools.append(make_task_tool(model, STYLE_PROMPT, workdir, [],
                                 shared_interrupt=interrupt_flag))  # ponytail: 子代理不载 MCP, 够用再说
-    return Agent(model, STYLE_PROMPT + skill_section(workdir), tools, workdir,
-                 max_turns=max_turns, shared_interrupt=interrupt_flag)
+    agent = Agent(model, STYLE_PROMPT + skill_section(workdir), tools, workdir,
+                  max_turns=max_turns, shared_interrupt=interrupt_flag)
+    attach_plugins(agent)  # 插件可选 attach: 拿 agent 引用/挂事件监听(worklog)
+    return agent
 
 
 if __name__ == "__main__":

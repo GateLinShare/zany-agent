@@ -33,6 +33,7 @@ from rich.text import Text
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # 直接跑本文件时补仓库根, core 包可见
 from core.agent import build_agent, text_of
+from core.plugins import attach_plugins
 from core.messages import user_content, est_tokens, result_text
 from core.mcp_loader import config_stamp
 from core.sessions import (
@@ -1398,7 +1399,8 @@ class ZanyTui:
                 with self._sess_lock:
                     save_session(self.sess_path, self.state["messages"], self.agent.usage,
                                  self.state["marks"], self.workdir, goal=self.state.get("goal"),
-                                 title=self.state["title"], archive=self.agent.archive)
+                                 title=self.state["title"], archive=self.agent.archive,
+                                 plugin_state=self.agent.plugin_state)
             self.log_write(f"[cyan]📝 已命名: {self.state['title']}[/cyan]")
             return
         if text.lower().startswith("/goal"):
@@ -1506,7 +1508,8 @@ class ZanyTui:
             with self._sess_lock:
                 save_session(self.sess_path, self.state["messages"], self.agent.usage,
                              self.state["marks"], self.workdir, goal=self.state["goal"],
-                             title=self.state.get("title"), archive=self.agent.archive)
+                             title=self.state.get("title"), archive=self.agent.archive,
+                             plugin_state=self.agent.plugin_state)
         except Exception as e:
             q.put(("line", f"[dim](会话保存失败: {e})[/dim]"))
         self._maybe_auto_title()
@@ -1605,6 +1608,8 @@ class ZanyTui:
         self.agent.usage = {"input": 0, "output": 0, "calls": 0}
         self.agent._last_prompt_tokens = None
         self.agent.archive = []  # 新对话不背上一场的压缩原文档案
+        self.agent.plugin_state = {}  # 游标等随会话状态一并清零
+        attach_plugins(self.agent)  # archive 清零后重建插件基线(否则旧游标大于新长度, 压缩不再留痕)
         self._last_tin = 0
         self._erase_frame()
         self.console.print("[dim](新对话, 下轮落盘另起新会话)[/dim]")
@@ -1618,6 +1623,8 @@ class ZanyTui:
         self.state["marks"] = data.get("marks", []) or []
         self.state["title"] = data.get("title")
         self.agent.archive = data.get("archive") or []  # 压缩原文档案接回(旧文件无此键)
+        self.agent.plugin_state = data.get("plugin_state") or {}  # 插件随会话状态捡回
+        attach_plugins(self.agent)  # archive/plugin_state 在 build_agent 后才接回, 重跑 attach 重建基线
         g = data.get("goal")
         self.state["goal"] = g
         if g:
@@ -1711,7 +1718,8 @@ class ZanyTui:
                         self.state["title"] = title
                         save_session(self.sess_path, self.state["messages"], self.agent.usage,
                                      self.state["marks"], self.workdir, goal=self.state.get("goal"),
-                                     title=title, archive=self.agent.archive)
+                                     title=title, archive=self.agent.archive,
+                                     plugin_state=self.agent.plugin_state)
             except Exception:
                 pass  # ponytail: 标题纯 UI 增强, 失败静默; hermes 会报错上屏, 我们不值当
 
@@ -1770,6 +1778,8 @@ def _headless(argv: list[str]) -> None:
             data = load_session_data(sess_path)
             messages = data["messages"]
             agent.archive = data.get("archive") or []
+            agent.plugin_state = data.get("plugin_state") or {}
+            attach_plugins(agent)  # archive/plugin_state 在 build_agent 后才接回, 重跑 attach 重建基线
             if data.get("usage"):
                 agent.restore(data["usage"])
             print(f"(接着会话 {sess_path.stem}, 已有 {len(messages)} 条)", file=sys.stderr)
@@ -1789,7 +1799,8 @@ def _headless(argv: list[str]) -> None:
     print(text_of(messages[-1]))
     if sess_path is None:
         sess_path = new_session_file(workdir)
-    save_session(sess_path, messages, agent.usage, workdir=workdir, archive=agent.archive)
+    save_session(sess_path, messages, agent.usage, workdir=workdir, archive=agent.archive,
+                 plugin_state=agent.plugin_state)
     u = agent.usage
     print(f"(tokens: in {u['input']:,} / out {u['output']:,}, {u['calls']} calls)", file=sys.stderr)
     print(f"(session: {sess_path.stem})", file=sys.stderr)

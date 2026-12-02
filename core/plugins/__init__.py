@@ -30,12 +30,34 @@ def _load(name: str):
     return mod
 
 
+_LOADED: list = []  # 本次 load_plugins 加载成功的插件模块(build_agent 后供 attach_plugins 用)
+
+
 def load_plugins(workdir: str) -> list[Tool]:
     tools: list[Tool] = []
+    _LOADED.clear()
     names = [n.strip() for n in os.environ.get("ZANY_PLUGINS", "").split(",") if n.strip()]
     for name in names:
         try:
-            tools += _load(name).register(workdir)
+            mod = _load(name)
+            tools += mod.register(workdir)
         except Exception as e:  # 依赖没装/文件写坏 → 该工具缺席,不崩启动
             print(f"(插件 {name} 加载失败, 跳过: {e!r})")
+            continue
+        _LOADED.append(mod)
     return tools
+
+
+def attach_plugins(agent) -> None:
+    """构造完主 agent 后调用: 插件可选暴露 attach(agent) 拿引用/挂事件监听。
+
+    与 register 同级别的可选约定 —— 不实现 attach 的插件零影响; 失败降级不崩。
+    """
+    for mod in _LOADED:
+        fn = getattr(mod, "attach", None)
+        if fn is None:
+            continue
+        try:
+            fn(agent)
+        except Exception as e:
+            print(f"(插件 {getattr(mod, '__name__', '?')} attach 失败, 跳过: {e!r})")
