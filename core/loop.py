@@ -56,6 +56,13 @@ class Agent:
         # 搬进来随会话落盘(archive 键) —— 压缩不丢原文, 可回溯/可重蒸馏。
         # 只写不读: 迭代更新仍喂上次摘要, 不喂全量(否则摘要调用自己变 120k 请求)。
         self.archive: list[dict] = []
+        # 插件事件监听(docs/worklog-plugin.md): stream 每个事件同步回调, 约定
+        # listener 只做入队等零耗时动作, 异常吞掉不炸主流程。build_agent 后由
+        # attach_plugins 填充。
+        self.listeners: list = []
+        # 插件随会话落盘的状态(worklog 游标等): save_session 原样写进顶层
+        # plugin_state 键, resume 捡回 —— 插件自己不感知会话文件路径。
+        self.plugin_state: dict = {}
         # 打断标志(hermes agent.interrupt): UI 线程置位, loop 在事件间隙协作式停下。
         # 标志住 dict 槽(单键读写原子, 无需锁): 子代理与主代理共享同一 dict,
         # task 工具在途时主对话打断能传导进子代理的检查点 a/b/c。无共享时自建。
@@ -126,6 +133,16 @@ class Agent:
         return [t.schema() for t in self.tools.values()]
 
     def stream(self, messages: list[dict]):
+        """_stream 的事件出口: 每个事件同步通知 listeners(零耗时约定, 见 __init__)。"""
+        for ev in self._stream(messages):
+            for fn in self.listeners:
+                try:
+                    fn(ev)
+                except Exception as e:
+                    print(f"(listener 失败, 忽略: {e!r})")
+            yield ev
+
+    def _stream(self, messages: list[dict]):
         """跑一轮完整对话(可能多轮工具循环), 原地追加 messages, yield 事件:
         ("thinking", delta) / ("text", delta) / ("tool_start", id, name, input)
         / ("tool_result", id, name, input_json, output)
