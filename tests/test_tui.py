@@ -22,6 +22,8 @@ class FakeAgent:
         self.usage = {"input": 0, "output": 0, "calls": 0}
         self._last_prompt_tokens = None
         self.interrupts = []
+        self.archive = []  # 与 core/loop.py Agent 接口对齐(压缩原文档案)
+        self.plugin_state = {}  # 插件随会话状态(worklog 游标)
 
     def _system(self):
         return "sys"
