@@ -57,6 +57,8 @@ git 分支约定（用户定的）：
   必须 `grep feishu pyproject.toml` 确认 extra 还在（被静默吃过一次，网关全起不来）。
 - develop 开工前：`git fetch origin && git log HEAD..origin/master --oneline` 非空先 merge 再干活。
 - filter-branch/历史重写必须 master+develop 同做同推，否则禁止。
+- Windows 侧提交代码前先转 LF（`dos2unix <文件>` 或 `sed -i 's/\r$//'`），
+  避免 CRLF 混入仓库；批量检查 `git diff --check` 报 trailing whitespace 即有 CRLF。
 
 常用命令：
 
