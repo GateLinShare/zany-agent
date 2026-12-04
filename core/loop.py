@@ -250,6 +250,9 @@ class Agent:
                     continue
                 else:
                     raise
+            if self._interrupt_requested:
+                # abort 砸 socket 后流可能"正常"读到 EOF 而非报错(半关闭): 同按打断收尾
+                aborted = True
             # 打断收尾(hermes close_interrupted_tool_sequence 的 Anthropic 版):
             # 丢未完成的 thinking 块(没有 signature, 原样回传会被 API 拒),
             # 保留 text/tool_use; 有 tool_use 就补 cancelled tool_result 保配对。

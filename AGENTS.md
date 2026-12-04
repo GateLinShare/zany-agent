@@ -36,6 +36,7 @@ core/
 | **账本当场接** | 真实 usage 只在流式聚合时能拿到（message_start/message_delta），聚合时顺手记账；展示用真实值，est 粗估只做压缩触发兜底 |
 | **压缩是 postflight** | 每轮响应后用真实 prompt_tokens 判定触发（hermes 语义）；防抖（降幅<10%连续两次停）和熔断（摘要失败即停）不可拆，防抖必须同口径 est vs est。另有超限兜底：413/超长 400 → 强压一次重试（run 限一次），preflight 用上次真实 tokens 判定覆盖不了单轮暴涨 |
 | **空回复重试** | 无 tool_use/无非空 text 即空，不 append 直接重试 3 次；耗尽落哨兵文本收尾。GLM/vLLM 网关偶发吐空 content assistant，不兜底=静默中断 |
+| **打断靠 shutdown** | `ChatModel.abort()` 对 httpx 连接池逐 socket `shutdown(SHUT_RDWR)`——`close(fd)` 唤不醒另一线程阻塞中的 recv（实测 15s 不醒）；覆盖流中 stalled 和等响应头（TTFB，GLM 长上下文首包 40s+）两个卡点。摸的是 httpcore 私有结构，升级 httpcore 后打断失效先查 model.py abort |
 | **MCP 快速认输** | pypi 不通环境 uvx 会卡几分钟：probe 15s、工具调用 60s 超时跳过；TUI 先起、MCP 后台补挂（失败服务器每 60s 重试，5 分钟窗口，失败落盘 ~/.zany/mcp-errors.log）；工具名 `mcp__<server>__<tool>` 前缀防跨服务器重名；配置在 `~/.zany/mcp_servers.json`（不入 git，各 checkout 共享）。rea-dispatcher 代码在 develop 仓 `mcp-servers/rea-dispatcher/`（克隆即用，见 docs/mcp-setup.md；develop 独有，master 不收） |
 | **模块名避让** | core/ 下文件名禁止叫 mcp.py、json.py 这类与三方包同名——`python core/tui.py` 直启时 core/ 进 sys.path[0]，会把自己 import 成 SDK（mcp.py 改名 mcp_loader.py 的教训，2026-11-12） |
 | **工具防爆层** | 输出截断 200k 字符保头 40%+尾 60%（错误在头、新输出在尾）、execute 超长全量落盘给路径、ls/read 上限提示带精确值、edit BOM/CRLF 透明；行为熔断账本 `_Ledger` 挂 Tool.ledger，压缩后 `loop.reset_tool_ledger()` 清空——都是提示不是阻断，把"你在循环里"喂给模型 |
