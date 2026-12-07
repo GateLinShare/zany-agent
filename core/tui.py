@@ -106,13 +106,21 @@ def _clip(s: str, n: int = CMD_CLIP) -> str:
     return s + "…"
 
 
+def _row_text(s: str) -> str:
+    """进活动区帧 rows[] 的裸文本: 去控制字符、空白(含换行)压成单行。
+    不变量: 帧的每一项必须恰占一个终端视觉行 —— 内嵌 \n 会被终端真折成多行,
+    len(rows) 记账就低, 擦帧欠擦, 顶部残帧逐次漏进滚动区(2026-12-05 在途工具行
+    刷屏根因; ambiguous 宽度/宽度来源/粘贴封顶是同病的其他病灶, 病根相同)。"""
+    return " ".join("".join(c for c in s if ord(c) >= 32).split())
+
+
 def _tool_detail(name: str, args: dict) -> str:
-    """工具参数摘要: execute/task 取全文, 其余取路径(长则保尾)"""
+    """工具参数摘要: execute/task 取全文, 其余取路径(长则保尾)。一律单行化。"""
     if name == "execute":
-        return str(args.get("command", ""))
+        return _row_text(str(args.get("command", "")))
     if name == "task":
-        return str(args.get("prompt", ""))
-    p = str(args.get("path", ""))
+        return _row_text(str(args.get("prompt", "")))
+    p = _row_text(str(args.get("path", "")))
     return ("..." + p[-32:]) if len(p) > 35 else p
 
 
@@ -1077,7 +1085,7 @@ class ZanyTui:
         # 会话选择列表(legacy 弹层替身): 高亮行品红, 其余默认亮色
         if self._pending_pick is not None:
             for i, (_f, ts, snippet, n) in enumerate(self._pending_pick):
-                one = " ".join(snippet.split())  # 摘要可能含换行, 帧按行计数会被撑爆
+                one = _row_text(snippet)  # 摘要可能含换行/控制符, 帧按行计数会被撑爆
                 cur = i == self._pick_idx
                 mark = f"{C_PROMPT}>{C_RESET} " if cur else "  "
                 style = C_PROMPT if cur else C_TEXT

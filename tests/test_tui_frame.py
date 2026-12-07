@@ -92,6 +92,22 @@ t._render_frame()
 body2 = t.term.buf.getvalue().rsplit("\x1b[?2026h", 1)[-1]
 assert "上略" in body2 and "log line 2" in body2, "光标上移后窗口没跟上"
 print("ok: 编辑器超屏截尾, 帧不高于终端, 光标可见且定位正确")
+
+# ---- 2026-12-05 在途工具行残帧: 帧内嵌 \n 被终端真折行, 帧高记账失配 → 欠擦刷屏 ----
+# execute 多行命令原样进在途行, 一个逻辑行渲染成 N 个视觉行, len(rows) 只记 1,
+# 擦帧只擦记账行数, 每秒重绘漏一批残帧进滚动区(同段内容重复绘制的根因)。
+import time as _time  # noqa: E402
+t.busy = True
+t._turn_t0 = _time.monotonic()
+t._inflight = {"t1": ("execute", {"command": 'cd /x && uv run python -c "\nimport sys\nfrom pathlib import Path\nprint(1)\n"'})}
+t._last_rows = None
+t._render_frame()
+body3 = t.term.buf.getvalue().rsplit("\x1b[?2026h", 1)[-1]
+n3 = body3.count("\n")  # 帧体 = N-1 个分隔 \n + 末尾 1 个; 无内嵌换行时恰好 = len(rows)
+assert t._frame_rows == n3, f"帧高记账 {t._frame_rows} 行 != 终端实际 {n3} 行, 擦帧必欠擦"
+assert body3.count("import sys") == 1 and "\nimport" not in body3, "在途工具行内嵌了裸换行"
+t.busy = False
+print("ok: 在途工具行单行化, 帧高记账与终端实际行数一致")
 # ---- 2026-11-24 残帧刷屏二犯: 帧宽必须问 stdin tty, 不许信 COLUMNS/stdout ----
 # shutil.get_terminal_size 先信 COLUMNS 环境变量、stdout 非终端时退固定值;
 # web 终端/套壳里两者都可能是错值 → 帧按错宽画 → 行被真终端二次折行 →
