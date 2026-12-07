@@ -6,6 +6,14 @@ setlocal
 cd /d "%~dp0..\.."
 set "REPO=%CD%"
 
+rem [0/3] 密钥: 运行时读 仓库根.env 优先, 缺则 ~/.zany/.env 兜底(与 deploy.sh 同口径)。
+rem 缺时自 env.example 播种后继续部署 —— 部署本身不需要密钥, 填好密钥即可用
+if not exist "%USERPROFILE%\.zany\.env" if not exist .env (
+  if not exist "%USERPROFILE%\.zany" mkdir "%USERPROFILE%\.zany"
+  copy /y env.example "%USERPROFILE%\.zany\.env" >nul
+  echo [0/3] 已播种 %USERPROFILE%\.zany\.env(自 env.example, 需填 ANTHROPIC_* 密钥)
+)
+
 rem [1/3] uv: 没有就提示装(官方安装器, 落 %USERPROFILE%\.local\bin)
 where uv >nul 2>nul
 if errorlevel 1 (
@@ -14,12 +22,6 @@ if errorlevel 1 (
   exit /b 1
 )
 echo [1/3] uv 已有
-
-rem 密钥: .env 不入库, 新机从 env.example 拷
-if not exist .env (
-  echo [!] 缺 .env: copy env.example .env 后填密钥
-  exit /b 1
-)
 
 rem [2/3] 依赖: --all-extras(develop 有 feishu/browser extra, master extras 为空, 两分支同口径)
 uv sync --all-extras
