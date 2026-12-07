@@ -9,8 +9,10 @@ pydantic 一大家子, Windows 上(安全软件过滤驱动放大每文件打开
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import socket
 
 import httpx
 
@@ -55,7 +57,6 @@ class ChatModel:
         self.model = model
         # thinking 计入 max_tokens, 8k 会被长思考整轮吃光(输出被截断, 无 text 无 tool_use)
         self.max_tokens = max_tokens or int(os.environ.get("ZANY_MAX_TOKENS", "24576"))
-        self._current = None  # 在途流(UI 线程 abort 时立即关闭, 不等下一个 SSE 事件)
 
     @property
     def client(self):
@@ -64,13 +65,25 @@ class ChatModel:
         return self._client
 
     def abort(self) -> None:
-        """关闭在途流, 阻塞中的事件迭代立即抛错返回(hermes 及时打断的实现方式)。"""
-        s = self._current
-        if s is not None:
-            try:
-                s.close()
-            except Exception:
-                pass
+        """立即断掉在途请求: 对 httpx 连接池里的 socket 逐个 shutdown。
+        不能走 response.close()/client.close() —— close(fd) 唤不醒另一线程
+        里阻塞中的 recv(经典坑, 实测 15s 不醒), 只有 shutdown 能立即断。
+        要覆盖两个卡点: 流中 stalled(收不到 SSE 事件, loop 的流中检查点不
+        触发)和等响应头阶段(响应对象还没建出来, 只能从池里摸 socket)。
+        被 shutdown 的连接由池丢弃, 下一轮自动重建; 子代理与主对话共享同一
+        client, 打断场景下全断正合适(task 的 kill 钩子逐个 abort 同此路)。
+        ponytail: _transport._pool/_connections/_network_stream 是 httpcore
+        私有结构, 升级 httpcore 后若打断不生效先查这里。"""
+        client = self._client
+        if client is None:
+            return
+        pool = getattr(getattr(client, "_transport", None), "_pool", None)
+        for conn in list(getattr(pool, "_connections", None) or []):
+            ns = getattr(getattr(conn, "_connection", None), "_network_stream", None)
+            sock = ns.get_extra_info("socket") if ns else None
+            if sock is not None:
+                with contextlib.suppress(Exception):
+                    sock.shutdown(socket.SHUT_RDWR)
 
     def stream(self, system: str, messages: list[dict], tools: list[dict] | None = None):
         """流式调一次模型, yield 协议原生事件 dict(message_start/content_block_*/
@@ -89,18 +102,14 @@ class ChatModel:
                 # 读出错误体再抛: 代理的报错文案(配额/限流)要能透给 UI
                 body_text = resp.read().decode("utf-8", "replace")
                 raise RuntimeError(f"HTTP {resp.status_code}: {body_text[:500]}")
-            self._current = resp
-            try:
-                for ev in _sse_events(resp):
-                    if ev.get("type") == "error":
-                        raise RuntimeError(f"API error: {ev.get('error')}")
-                    yield ev
-            finally:
-                self._current = None
+            for ev in _sse_events(resp):
+                if ev.get("type") == "error":
+                    raise RuntimeError(f"API error: {ev.get('error')}")
+                yield ev
 
     def complete(self, system: str, prompt: str, max_tokens: int = 4096) -> str:
-        """单轮非流式语义, 实现走流式(注册进 _current)—— 压缩摘要等后台活也能被打断 abort。
-        与 stream() 共用 _current 槽位; 调用方串行(都在 agent worker 线程), 不冲突。"""
+        """单轮非流式语义, 实现走流式 —— 压缩摘要等后台活同样被 abort 覆盖
+        (abort 走连接池砸 socket, 不依赖注册在途响应对象)。"""
         parts = []
         with self.client.stream(
             "POST", "/v1/messages",
@@ -110,11 +119,7 @@ class ChatModel:
             if resp.status_code >= 400:
                 body_text = resp.read().decode("utf-8", "replace")
                 raise RuntimeError(f"HTTP {resp.status_code}: {body_text[:500]}")
-            self._current = resp
-            try:
-                for ev in _sse_events(resp):
-                    if ev.get("type") == "content_block_delta" and ev["delta"]["type"] == "text_delta":
-                        parts.append(ev["delta"]["text"])
-            finally:
-                self._current = None
+            for ev in _sse_events(resp):
+                if ev.get("type") == "content_block_delta" and ev["delta"]["type"] == "text_delta":
+                    parts.append(ev["delta"]["text"])
         return "".join(parts)
