@@ -6,7 +6,7 @@ gateway/main.py 能给出清晰的安装提示。纯函数(解析/分段/门禁)
 门禁(与 docs/feishu-integration.md §1.3 一致):
 - FEISHU_ALLOWED_USERS 为空/未命中 = 回 open_id 配置引导(陌生人可自助拿 id 加白), 敲门日志同步留痕
 - 群聊必须 @bot 才算正对 bot 说话; 私聊天然全归 bot
-- 非文本消息: 明确回"仅支持文本"(用户能感知, 与白名单拒绝的沉默区分开)
+- 非文本消息: 图片/文件落盘转占位符, 其余明确回"只认文本、图片和文件"(用户能感知, 与白名单拒绝的沉默区分开)
 """
 
 import json
@@ -19,6 +19,7 @@ from core.sessions import project_dir
 
 SEND_CHUNK = 4000  # 发送分段上限(字符): 飞书 text 消息舒适区, 超长切多段
 IMG_DIR = Path("/tmp/feishu-images")  # 图片消息落盘处, 会话文件里存路径占位符
+FILE_DIR = Path("/tmp/feishu-files")  # 文档消息落盘处(飞书资源接口单文件上限 30MB, 服务端拒超限)
 
 
 def sniff_image_ext(data: bytes) -> str:
@@ -32,6 +33,12 @@ def sniff_image_ext(data: bytes) -> str:
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return ".webp"
     return ".jpg"
+
+
+def safe_filename(name: str) -> str:
+    """file_name 净化: 只留文件名部分(防飞书侧带路径穿越), 剥控制字符, 空则兜底。"""
+    out = Path(name).name.replace("\x00", "").strip()
+    return out or "文件"
 
 
 # ---- 纯函数(可单测) ----
@@ -52,12 +59,51 @@ def parse_incoming(data) -> dict | None:
             "message_id": msg.message_id,
             "chat_id": msg.chat_id,
             "chat_type": msg.chat_type,
+            "message_type": msg.message_type,  # 留痕/拒收提示用
             "sender_id": getattr(getattr(ev.sender, "sender_id", None), "open_id", ""),
             "mentions": mentions,
         }
         if msg.message_type == "image":
             out["image_key"] = json.loads(msg.content).get("image_key", "")
             out["is_text"] = False
+            return out
+        if msg.message_type == "file":
+            content = json.loads(msg.content)
+            out["file_key"] = content.get("file_key", "")
+            out["file_name"] = content.get("file_name", "")
+            out["is_text"] = False
+            return out
+        if msg.message_type == "post":
+            # 富文本: 文字+图片/文件混排(拖文件进输入框再补一句描述 = post 而非 file)
+            content = json.loads(msg.content)
+            parts, imgs, files = [], [], []
+            if content.get("title"):
+                parts.append(content["title"])
+            for para in content.get("content") or []:
+                for el in para or []:
+                    tag = el.get("tag")
+                    if tag == "text":
+                        parts.append(el.get("text", ""))
+                    elif tag == "at":
+                        parts.append(el.get("user_name", ""))
+                    elif tag == "a":
+                        parts.append(el.get("text") or el.get("href", ""))
+                    elif tag == "img":
+                        imgs.append(el.get("image_key", ""))
+                    elif tag == "media":  # 视频/音频附件在富文本里是 media 块
+                        files.append({"file_key": el.get("file_key", ""),
+                                      "file_name": el.get("file_name", "")})
+            # 文件附件不在段落里, 在顶层 files 字段(实测 2026-12-07)
+            for f in content.get("files") or []:
+                fk = f.get("file_key", "")
+                if fk and fk not in {x["file_key"] for x in files}:
+                    files.append({"file_key": fk, "file_name": f.get("file_name", "")})
+            out["text"] = " ".join(p for p in parts if p).strip()
+            if imgs:
+                out["post_images"] = imgs
+            if files:
+                out["post_files"] = files
+            out["is_text"] = not imgs and not files  # 纯文本 post 直通, 带附件走下载管线
             return out
         if msg.message_type != "text":
             out["is_text"] = False
@@ -156,6 +202,8 @@ class FeishuChannel:
         item = parse_incoming(data)
         if item is None:
             return
+        mtype = item.get("message_type", "?")
+        print(f"(收到 {mtype} 消息 from {item['sender_id'][:10]}…)", flush=True)
         mid = item["message_id"]
         if mid in self._seen:
             return
@@ -176,12 +224,36 @@ class FeishuChannel:
                       "(多个用逗号分隔), 然后重启 gateway 即可。")
             return
         if not item["is_text"]:
+            if item.get("post_files") or item.get("post_images"):
+                # 富文本: 正文 + 多个附件, 逐个下载后拼占位符(失败任一即整体报错重发)
+                texts = [item["text"]] if item["text"] else []
+                ok = True
+                for k in item.get("post_images", []):
+                    one = dict(item, image_key=k)
+                    ok = self._download_image(one) and ok
+                    texts.append(one["text"])
+                for f in item.get("post_files", []):
+                    one = dict(item, file_key=f["file_key"], file_name=f["file_name"])
+                    ok = self._download_file(one) and ok
+                    texts.append(one["text"])
+                if ok and texts:
+                    item["text"] = "\n".join(texts)
+                    item["is_text"] = True
+                    self._on_message(item)
+                else:
+                    self.send(item["chat_id"], "⚠️ 附件下载失败, 请重发一次。")
+                return
             if item.get("image_key") and self._download_image(item):
                 self._on_message(item)  # 图片已落盘, text 是 [图片: 路径] 占位符
             elif item.get("image_key"):
                 self.send(item["chat_id"], "⚠️ 图片下载失败, 请重发一次。")
+            elif item.get("file_key") and self._download_file(item):
+                self._on_message(item)  # 文档已落盘, text 是 [文档: 路径] 占位符
+            elif item.get("file_key"):
+                self.send(item["chat_id"], "⚠️ 文件下载失败(可能超过 30MB), 请重发一次。")
             else:
-                self.send(item["chat_id"], "抱歉, 我目前只认文本消息和图片。")
+                self.send(item["chat_id"],
+                          f"抱歉, 我目前只认文本、图片和文件消息(收到的是 {mtype})。")
             return
         if item["text"]:
             self._on_message(item)
@@ -208,6 +280,34 @@ class FeishuChannel:
         path = IMG_DIR / f"{item['message_id']}{sniff_image_ext(data)}"
         path.write_bytes(data)
         item["text"] = f"[图片: {path}]"
+        item["is_text"] = True
+        return True
+
+    def _download_file(self, item: dict) -> bool:
+        """飞书文件消息 → 落盘 FILE_DIR, item["text"] 填 [文档: 路径] 占位符。
+
+        与图片同走 GetMessageResource, 仅 type=file; 文件名保原名(message_id 前缀防同名片盖)。
+        """
+        from lark_oapi.api.im.v1 import GetMessageResourceRequest
+
+        req = (GetMessageResourceRequest.builder()
+               .message_id(item["message_id"])
+               .file_key(item["file_key"])
+               .type("file")
+               .build())
+        try:
+            resp = self._client.im.v1.message_resource.get(req)
+        except Exception as e:
+            print(f"(文件下载异常: {e})", flush=True)
+            return False
+        if not resp.success() or not resp.file:
+            print(f"(文件下载失败: {resp.code} {resp.msg})", flush=True)
+            return False
+        data = resp.file.read()
+        FILE_DIR.mkdir(parents=True, exist_ok=True)
+        path = FILE_DIR / f"{item['message_id']}_{safe_filename(item.get('file_name') or '')}"
+        path.write_bytes(data)
+        item["text"] = f"[文档: {path}](二进制格式如 PDF/DOCX/XLSX 需用 execute 提取文本后回答)"
         item["is_text"] = True
         return True
 

@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from gateway.channels.feishu import (  # noqa: E402
     is_addressed,
     parse_incoming,
+    safe_filename,
     session_path,
     sniff_image_ext,
     split_message,
@@ -60,6 +61,49 @@ def test_parse_image_takes_image_key():
     assert item["image_key"] == "img_v3_abc"
     assert item["is_text"] is False
     assert item["message_id"]
+
+
+def test_parse_file_takes_file_key():
+    content = json.dumps({"file_key": "file_v3_abc", "file_name": "报告.docx"})
+    item = parse_incoming(FakeMsg("", mtype="file", content=content))
+    assert item["file_key"] == "file_v3_abc"
+    assert item["file_name"] == "报告.docx"
+    assert item["is_text"] is False
+    assert item["message_id"]
+
+
+def test_parse_post_mixed():
+    # 描述+文件混排的富文本: 文本拼出, 附件进列表(文件在顶层 files 字段, 实测结构)
+    content = json.dumps({"title": "季度汇报",
+                          "content": [[
+                              {"tag": "text", "text": "帮我看下这个"},
+                              {"tag": "at", "user_name": "小助手"},
+                              {"tag": "img", "image_key": "img_9"},
+                          ]],
+                          "files": [{"file_key": "fk_9", "file_name": "数据.xlsx", "is_folder": False}]})
+    item = parse_incoming(FakeMsg("", mtype="post", content=content))
+    assert item["text"] == "季度汇报 帮我看下这个 小助手", item["text"]
+    assert item["post_files"] == [{"file_key": "fk_9", "file_name": "数据.xlsx"}]
+    assert item["post_images"] == ["img_9"]
+    assert item["is_text"] is False
+
+
+def test_parse_post_plain_text():
+    # 纯文本富文本(带格式/链接): 直接当文本, 不走附件管线
+    content = json.dumps({"content": [[
+        {"tag": "text", "text": "你好"}, {"tag": "a", "text": "链接", "href": "http://x"},
+    ]]})
+    item = parse_incoming(FakeMsg("", mtype="post", content=content))
+    assert "你好" in item["text"] and "链接" in item["text"], item["text"]
+    assert item["is_text"] is True
+    assert "post_files" not in item
+
+
+def test_safe_filename():
+    assert safe_filename("../../etc/passwd") == "passwd"
+    assert safe_filename("a\x00b.pdf") == "ab.pdf"
+    assert safe_filename("  ") == "文件"
+    assert safe_filename("报告.docx") == "报告.docx"
 
 
 def test_sniff_image_ext():

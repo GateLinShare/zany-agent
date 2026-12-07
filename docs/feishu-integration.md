@@ -276,7 +276,8 @@ gateway/run.sh start
 
 按本文档实现完毕：`gateway/main.py`（入口/配置防呆/优雅停）、`gateway/router.py`（每会话队列+worker，
 盘为中心：读盘→建 Agent→跑→写盘）、`gateway/cron.py`（CronStore + 20s tick + cron_job 工具）、
-`gateway/channels/feishu.py`（lark-oapi ws 封装/解析/门禁/去重/分段发送）。启动停机 `gateway/run.sh`。
+`gateway/channels/feishu.py`（lark-oapi ws 封装/解析/门禁/去重/分段发送；文本/图片/文件入站，
+图片落盘转 `[图片: 路径]`、文件落盘转 `[文档: 路径]` 占位符随文本进 agent）。启动停机 `gateway/run.sh`。
 依赖走 `uv sync --extra feishu`（lark-oapi + websockets）。纯逻辑单测：`uv run python tests/test_gateway.py`
 （解析/门禁/分段/会话路径/cron 往返与分钟槽去重/router 端到端 mock 冒烟，8 项）。
 真实联调需在 .env 填 FEISHU_APP_ID/SECRET/ALLOWED_USERS 后按上方验证清单走一遍。
