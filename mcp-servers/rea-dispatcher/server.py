@@ -14,6 +14,7 @@
 import asyncio
 import json
 import os
+import shutil
 import subprocess
 import time
 from contextlib import asynccontextmanager
@@ -36,7 +37,7 @@ def _rea_mjs() -> str:
     hit = os.environ.get("REA_MJS")
     if hit and Path(hit).is_file():
         return hit
-    root = subprocess.run(["npm", "root", "-g"], capture_output=True, text=True, timeout=60).stdout.strip()
+    root = subprocess.run([shutil.which("npm") or "npm", "root", "-g"], capture_output=True, text=True, timeout=60).stdout.strip()
     cand = Path(root) / "rea-agents" / "scripts" / "rea.mjs"
     if cand.is_file():
         return str(cand)
