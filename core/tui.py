@@ -955,6 +955,8 @@ class ZanyTui:
         self._seg_lock = threading.Lock()
         self._q: "queue.Queue[tuple]" = queue.Queue()
         self._th: threading.Thread | None = None
+        self._np: str | None = None   # 无标记粘贴收集缓冲(None=非收集态)
+        self._np_t = 0.0              # 收集态最后收键时刻(超时放回用)
 
     # ---- 启动/收摊 ----
     def start(self) -> None:
@@ -1182,6 +1184,22 @@ class ZanyTui:
             self._dirty = True
             return
         self._exit_pending = 0.0
+        # 无标记粘贴收集: PyCharm/ConPTY 不透传 bracketed paste(探针实测纯字符流,
+        # 整块 <1ms 到齐 + 末尾孤立 \r 晚 ~100ms), 逐键直插会让粘贴末尾的换行把
+        # 整段直接提交出去且永不折叠。改成整段先攒, 流断了统一定夺折叠/展开,
+        # 语义对齐 bracketed paste(粘完停住等回车)
+        if self._np is not None:
+            if len(key) == 1 and (key.isprintable() or key == "\t"):
+                self._np += key
+                self._np_t = time.monotonic()
+                return
+            if key not in ("\r", "\n"):
+                self._np_flush()  # 控制键混入: 内容放回编辑器, 该键继续走正常分支
+        elif (len(key) == 1 and (key.isprintable() or key == "\t")
+                and self._pending_pick is None and self.term.more_input()):
+            self._np = key  # 窗口内还有后续键 = 高速注入开始; 人手两键进不了这个窗口
+            self._np_t = time.monotonic()
+            return
         if key == "CTRL_D":
             if not self.busy and not self.ed.text():
                 raise SystemExit(0)
@@ -1211,12 +1229,17 @@ class ZanyTui:
                 self.ed.handle(key)  # 粘贴内的换行, 不提交
                 self._dirty = True
                 return
+            if self._np is not None:  # 收集态: \r/\n 是流的一部分, 原样攒(\r\n 由 insert_paste 归一)
+                self._np += key
+                if self.term.more_input():
+                    self._np_t = time.monotonic()
+                    return
+                self._np_flush()  # 流断(\r 后无后续): 折叠定夺, 不提交
+                return
             if self._pending_pick is None and self.term.more_input():
-                # 无标记粘贴启发式(ink 同款): Enter 后 20ms 内还有输入在途 =
-                # 终端不支持 bracketed paste(PyCharm/ConPTY), 当纯换行插入不提交;
-                # 粘完末尾无后续的 Enter 才整段提交。picker 态不启用(回车要消费弹层)
-                self.ed.insert("\n")
-                self._dirty = True
+                # 无标记粘贴以换行开头(首行是空行): 同样开收集, 见 _on_key 顶部
+                self._np = key
+                self._np_t = time.monotonic()
                 return
             if self.ed.lines[self.ed.cy].endswith("\\"):
                 self.ed.handle("\r")  # 行尾反斜杠 = 软换行(claude 同款), 不提交
@@ -1250,6 +1273,17 @@ class ZanyTui:
             return
         self.ed.handle(key)
         self._dirty = True
+
+    def _np_flush(self) -> None:
+        """无标记粘贴流结束: 整段走折叠判定(与 bracketed/clipboard 同一入口);
+        不自动提交, 等用户回车 —— 粘贴末尾的孤立换行不再把整段直接发出去。"""
+        buf, self._np = self._np, None
+        trace(f"np_flush {len(buf or '')} chars")
+        if buf:
+            self.ed.handle("PASTE_ON")
+            self.ed.insert_paste(buf)
+            self.ed.handle("PASTE_OFF")
+            self._dirty = True
 
     def _nav(self, key: str) -> None:
         ed = self.ed
@@ -1296,6 +1330,8 @@ class ZanyTui:
                 self._drain_q()  # 轮内的工具行/分段定稿要即时上屏, 不能憋到轮末
                 if key:
                     self._on_key(key)
+                elif self._np is not None and time.monotonic() - self._np_t > 0.1:
+                    self._np_flush()  # 流尾无换行的粘贴(短文本/IME 串): 静默超时放回
                 if self.busy and self._th is not None and not self._th.is_alive():
                     self._finish_turn()
                 if self._dirty or self.busy:

@@ -228,15 +228,17 @@ def main():
     t4._on_key("CTRL_C")  # 有草稿: 只清空不退出
     assert t4.ed.text() == "" and t4._exit_pending == 0.0
 
-    # ---- 无标记粘贴启发式: Enter 后有输入在途 → 纯换行不提交, 末尾 Enter 才整段发 ----
+    # ---- 无标记粘贴收集(PyCharm/ConPTY): 整段先攒, 流断折叠/放回, 粘完停住等回车 ----
     t9, agent9, _ = make_tui(tmp / "i")
     (tmp / "i").mkdir()
     t9.term.more_input = lambda: True  # 模拟 PyCharm/ConPTY: 粘贴字符流还在注入
-    t9.ed.insert("line1")
-    t9._on_key("\r")
-    assert t9.ed.lines == ["line1", ""] and not t9.busy  # 粘贴流内: 换行不提交
-    t9.term.more_input = lambda: False  # 粘完, 末尾 Enter 无后续
-    t9._on_key("\r")
+    for ch in "line1":
+        t9._on_key(ch)
+    assert t9._np == "line1" and t9.ed.text() == ""  # 收集中不入编辑器
+    t9.term.more_input = lambda: False  # 粘完, 流尾 \r 无后续 → 流断
+    t9._on_key("\r")  # 末尾 \r 是粘贴内容的一部分, 攒入后触发折叠定夺
+    assert t9._np is None and t9.ed.lines == ["line1", ""] and not t9.busy  # 放回但不提交
+    t9._on_key("\r")  # 用户回车才提交
     assert t9.busy and "line1" in str(t9.state["messages"][0]["content"])
     settle(t9)
 
