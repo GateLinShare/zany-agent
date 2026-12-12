@@ -17,3 +17,9 @@ release/dist/
 # 本地草稿: 临时脚本(tmp/) 与 commit message 载体(GBK 乱码规避) 
 tmp/ 
 tmp-commit-msg.txt 
+
+# gateway runtime state
+gateway/.gateway.log
+gateway/.gateway.pid
+gateway/channels/.seen_msgids
+gateway/cron_jobs.json
