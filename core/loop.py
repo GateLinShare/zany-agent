@@ -52,6 +52,17 @@ class Agent:
         # session 级 token 账本(hermes sessions 表语义): 真实 usage 累计,
         # 随 save_session 落盘、resume 时恢复。子代理消耗不计入。
         self.usage = {"input": 0, "output": 0, "calls": 0}
+        # 压缩原文档案(docs/compaction-plan.md 方案 A): 被摘要替换掉的原消息
+        # 搬进来随会话落盘(archive 键) —— 压缩不丢原文, 可回溯/可重蒸馏。
+        # 只写不读: 迭代更新仍喂上次摘要, 不喂全量(否则摘要调用自己变 120k 请求)。
+        self.archive: list[dict] = []
+        # 插件事件监听(docs/worklog-plugin.md): stream 每个事件同步回调, 约定
+        # listener 只做入队等零耗时动作, 异常吞掉不炸主流程。build_agent 后由
+        # attach_plugins 填充。
+        self.listeners: list = []
+        # 插件随会话落盘的状态(worklog 游标等): save_session 原样写进顶层
+        # plugin_state 键, resume 捡回 —— 插件自己不感知会话文件路径。
+        self.plugin_state: dict = {}
         # 打断标志(hermes agent.interrupt): UI 线程置位, loop 在事件间隙协作式停下。
         # 标志住 dict 槽(单键读写原子, 无需锁): 子代理与主代理共享同一 dict,
         # task 工具在途时主对话打断能传导进子代理的检查点 a/b/c。无共享时自建。
@@ -122,6 +133,16 @@ class Agent:
         return [t.schema() for t in self.tools.values()]
 
     def stream(self, messages: list[dict]):
+        """_stream 的事件出口: 每个事件同步通知 listeners(零耗时约定, 见 __init__)。"""
+        for ev in self._stream(messages):
+            for fn in self.listeners:
+                try:
+                    fn(ev)
+                except Exception as e:
+                    print(f"(listener 失败, 忽略: {e!r})")
+            yield ev
+
+    def _stream(self, messages: list[dict]):
         """跑一轮完整对话(可能多轮工具循环), 原地追加 messages, yield 事件:
         ("thinking", delta) / ("text", delta) / ("tool_start", id, name, input)
         / ("tool_result", id, name, input_json, output)
@@ -219,15 +240,19 @@ class Agent:
                     # 要么是 user(tool_result) 要么是首轮 user, 均闭合, 压缩不破坏配对。
                     self._overflow_retried = True
                     try:
-                        _, _, _, est_after = maybe_summarize(
+                        _, _, _, est_after, stale = maybe_summarize(
                             self.model, messages, trigger_tokens=1 << 62)
                     except Exception:
                         raise e from None
+                    self.archive.extend(stale)  # 强压同样不丢原文
                     self.reset_tool_ledger()  # 摘要改写掉旧 read 结果, 行为账本同步失效
                     yield ("compact", 0, est_after)
                     continue
                 else:
                     raise
+            if self._interrupt_requested:
+                # abort 砸 socket 后流可能"正常"读到 EOF 而非报错(半关闭): 同按打断收尾
+                aborted = True
             # 打断收尾(hermes close_interrupted_tool_sequence 的 Anthropic 版):
             # 丢未完成的 thinking 块(没有 signature, 原样回传会被 API 拒),
             # 保留 text/tool_use; 有 tool_use 就补 cancelled tool_result 保配对。
@@ -407,7 +432,7 @@ class Agent:
         if self._compact_dead or self._ineffective >= 2:
             return []
         try:
-            compressed, tokens, est_before, est_after = maybe_summarize(
+            compressed, tokens, est_before, est_after, stale = maybe_summarize(
                 self.model, messages, prompt_tokens=self._last_prompt_tokens)
         except Exception as e:  # 压缩失败不炸轮次 —— 错误即文本
             if self._interrupt_requested:  # 打断引发的 abort 错误不是摘要故障, 不熔断
@@ -416,6 +441,7 @@ class Agent:
             return [("compact_error", str(e))]
         if not compressed:
             return []
+        self.archive.extend(stale)  # 被压原文归档(压缩改写掉的部分, 见 __init__ 注释)
         self.reset_tool_ledger()  # 摘要改写掉旧 read 结果, 行为账本(去重 stub)必须同步失效
         # 防抖同口径: est vs est(真实值与 est 差一个 system+tools 的量, 不能混比)
         self._ineffective = self._ineffective + 1 if est_after >= est_before * 0.9 else 0

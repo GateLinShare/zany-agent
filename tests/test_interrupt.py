@@ -156,9 +156,92 @@ def test_normal_turn_unaffected():
     assert not agent.was_interrupted
 
 
+# ---- 真 httpx + 假 SSE 服务器: abort 必须能砸醒阻塞中的 recv ----
+# 关键坑: 另一线程阻塞在 socket recv 时, response.close()/client.close()
+# 都唤不醒(fd 引用还在), 只有对底层 socket shutdown 才能立即断。
+
+import httpx
+import os
+import socket as _socket
+
+from core.model import ChatModel
+
+
+class _StalledServer:
+    """假 SSE 服务器: ttfb 模式收了请求拖着不给响应头; mid 模式发完一帧后装死。"""
+
+    def __init__(self, mode):
+        self.mode = mode
+        self.srv = _socket.socket()
+        self.srv.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+        self.srv.bind(("127.0.0.1", 0))
+        self.srv.listen(2)
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.srv.getsockname()[1]}"
+
+    def _accept(self):
+        while True:
+            c, _ = self.srv.accept()
+            threading.Thread(target=self._handle, args=(c,), daemon=True).start()
+
+    def _handle(self, conn):
+        conn.recv(4096)
+        if self.mode == "mid":
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+            conn.sendall(b'data: {"type":"message_start","message":{"usage":{}}}\n\n')
+            conn.sendall(b'data: {"type":"content_block_start","index":0,'
+                         b'"content_block":{"type":"text"}}\n\n')
+            conn.sendall('data: {"type":"content_block_delta","index":0,'
+                         '"delta":{"type":"text_delta","text":"部分"}}\n\n'.encode())
+        time.sleep(60)  # 装死: shutdown 必须砸醒阻塞中的 recv
+        conn.close()
+
+
+def _stall_case(mode):
+    os.environ.setdefault("ANTHROPIC_API_KEY", "test-key")
+    srv = _StalledServer(mode)
+    client = httpx.Client(base_url=srv.url,
+                          timeout=httpx.Timeout(600.0, connect=10.0))
+    model = ChatModel("test-model", client=client)
+    agent = Agent(model, "", [], tempfile.mkdtemp())
+    msgs = [{"role": "user", "content": "hi"}]
+    events = []
+    th = threading.Thread(target=lambda: events.extend(agent.stream(msgs)))
+    th.start()
+    time.sleep(1.5)  # 等消费线程卡进 TTFB 或流中
+    t0 = time.monotonic()
+    agent.interrupt("测试打断")
+    th.join(5)
+    elapsed = time.monotonic() - t0
+    assert not th.is_alive(), f"[{mode}] 打断后 run 线程仍阻塞"
+    assert elapsed < 3, f"[{mode}] 打断等了 {elapsed:.1f}s, shutdown 没砸醒"
+    assert events and events[-1][0] == "interrupted", f"[{mode}] 未落打断收尾: {events[-1:]}"
+    assert agent.was_interrupted
+    return events, msgs
+
+
+def test_abort_wakes_stalled_midstream():
+    """流中装死(收不到 SSE 事件, 流中检查点永远不触发): abort 必须立即断流,
+    已收到的 partial text 保留, 消息序列合法可回放。"""
+    events, msgs = _stall_case("mid")
+    assert ("text", "部分") in events
+    assert msgs[-1]["role"] == "assistant"
+    assert msgs[-1]["content"][0]["text"] == "部分"
+
+
+def test_abort_wakes_ttfb_stall():
+    """等响应头阶段装死(GLM 长上下文首包 40s+ 的场景): 响应对象还没建出来,
+    旧实现 abort 是空操作 —— 必须从连接池摸 socket 砸醒。"""
+    _stall_case("ttfb")
+
+
 if __name__ == "__main__":
-    for fn in (test_interrupt_abandons_inflight_tool, test_interrupt_discards_remaining_calls,
+    for fn in (test_interrupt_abandons_inflight_tool, test_interrupt_discards_all_calls,
                test_execute_killed_on_interrupt, test_interrupt_reaches_subagent,
-               test_normal_turn_unaffected):
+               test_normal_turn_unaffected,
+               test_abort_wakes_stalled_midstream, test_abort_wakes_ttfb_stall):
         fn()
         print(f"{fn.__name__} ok")

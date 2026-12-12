@@ -37,6 +37,8 @@ def save_session(
     workdir: str = "",
     goal: dict | None = None,
     title: str | None = None,
+    archive: list | None = None,
+    plugin_state: dict | None = None,
 ) -> None:
     path.parent.mkdir(exist_ok=True)
     data = {
@@ -44,6 +46,10 @@ def save_session(
         "workdir": str(Path(workdir)) if workdir else "",  # 归属审计: 会话跑在哪个工作目录
         "messages": messages,
     }
+    if archive:
+        # 压缩原文档案(docs/compaction-plan.md 方案 A): 被摘要替换掉的原消息流水,
+        # 顶层平铺不进 messages —— 模型上下文零变化, 原文可回溯/可重蒸馏
+        data["archive"] = archive
     if usage:
         data["usage"] = usage  # session 级 token 累计(hermes sessions 表语义)
     if marks:
@@ -52,6 +58,8 @@ def save_session(
         data["marks"] = marks
     if goal:
         data["goal"] = goal  # goal 模式状态(objective/status/turns), /resume 捡回
+    if plugin_state:
+        data["plugin_state"] = plugin_state  # 插件随会话状态(worklog 游标等), resume 捡回
     if title:
         data["title"] = title  # 会话标题(模型自动生成或 /title 手动), /resume 列表展示
     path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")

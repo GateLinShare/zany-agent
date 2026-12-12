@@ -22,6 +22,8 @@ class FakeAgent:
         self.usage = {"input": 0, "output": 0, "calls": 0}
         self._last_prompt_tokens = None
         self.interrupts = []
+        self.archive = []  # 与 core/loop.py Agent 接口对齐(压缩原文档案)
+        self.plugin_state = {}  # 插件随会话状态(worklog 游标)
 
     def _system(self):
         return "sys"
@@ -305,7 +307,7 @@ def main():
     t8.ed.insert("d")  # 再打一键 → 重绘: 擦帧必须先原路下移回帧底
     t8._render_frame()
     o2 = t8.term.out.getvalue()[len(o1):]
-    assert o2.startswith("\x1b[3B\r\x1b[4A\x1b[J"), repr(o2[:40])
+    assert o2.startswith("\x1b[?2026h\x1b[?25l\x1b[3B\r\x1b[4A\x1b[J"), repr(o2[:40])
     # 定位后编辑器状态变了(清空), 擦帧仍用记录值, 不按当前状态反推
     t8.ed.set_text("多\n行")
     t8._on_key("UP")  # 光标到第 1 行: park=2+2-0=4; 若按清空后状态反推会是 3

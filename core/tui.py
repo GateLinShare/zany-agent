@@ -33,6 +33,7 @@ from rich.text import Text
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # 直接跑本文件时补仓库根, core 包可见
 from core.agent import build_agent, text_of
+from core.plugins import attach_plugins
 from core.messages import user_content, est_tokens, result_text
 from core.mcp_loader import config_stamp
 from core.sessions import (
@@ -105,13 +106,21 @@ def _clip(s: str, n: int = CMD_CLIP) -> str:
     return s + "…"
 
 
+def _row_text(s: str) -> str:
+    """进活动区帧 rows[] 的裸文本: 去控制字符、空白(含换行)压成单行。
+    不变量: 帧的每一项必须恰占一个终端视觉行 —— 内嵌 \n 会被终端真折成多行,
+    len(rows) 记账就低, 擦帧欠擦, 顶部残帧逐次漏进滚动区(2026-12-05 在途工具行
+    刷屏根因; ambiguous 宽度/宽度来源/粘贴封顶是同病的其他病灶, 病根相同)。"""
+    return " ".join("".join(c for c in s if ord(c) >= 32).split())
+
+
 def _tool_detail(name: str, args: dict) -> str:
-    """工具参数摘要: execute/task 取全文, 其余取路径(长则保尾)"""
+    """工具参数摘要: execute/task 取全文, 其余取路径(长则保尾)。一律单行化。"""
     if name == "execute":
-        return str(args.get("command", ""))
+        return _row_text(str(args.get("command", "")))
     if name == "task":
-        return str(args.get("prompt", ""))
-    p = str(args.get("path", ""))
+        return _row_text(str(args.get("prompt", "")))
+    p = _row_text(str(args.get("path", "")))
     return ("..." + p[-32:]) if len(p) > 35 else p
 
 
@@ -308,6 +317,19 @@ def cells(s: str) -> int:
         wide = e in ("W", "F") or (e == "A" and (ambig_wide or not 0x2500 <= ord(ch) <= 0x257F))
         n += 2 if wide else 1
     return n
+
+
+def _term_width() -> int:
+    """终端宽度: 问 stdin 这个 tty(与 setup() 的 VT 判定同源)。不走
+    shutil.get_terminal_size —— 它先信 COLUMNS 环境变量、stdout 非终端时退
+    固定值, 帧按错宽画 → 帧行被真终端二次折行 → 帧高失配 → 擦帧欠擦,
+    忙时残帧每秒刷屏(2026-11-16 ambiguous 之后的二犯, 模拟器复现定位)。"""
+    for f in (sys.stdin, getattr(sys, "__stdout__", None)):
+        try:
+            return os.get_terminal_size(f.fileno()).columns
+        except Exception:
+            continue
+    return 100
 
 
 def _split_width(s: str, width: int) -> list[str]:
@@ -904,7 +926,7 @@ class ZanyTui:
         self.sess_path = None
         self.resume_id = resume_id
         self.term = term or Term()
-        self.console = console or Console()
+        self.console = console or Console(width=_term_width())
         self.busy = False
         self._exit_pending = 0.0
         self._interrupt_pending = False
@@ -1042,7 +1064,7 @@ class ZanyTui:
         return rows[-max_rows:]
 
     def _render_frame(self) -> None:
-        w = shutil.get_terminal_size((100, 24)).columns
+        w = _term_width()
         rows: list[str] = []
         with self._seg_lock:
             think, text = self._seg["think"], self._seg["text"]
@@ -1065,7 +1087,7 @@ class ZanyTui:
         # 会话选择列表(legacy 弹层替身): 高亮行品红, 其余默认亮色
         if self._pending_pick is not None:
             for i, (_f, ts, snippet, n) in enumerate(self._pending_pick):
-                one = " ".join(snippet.split())  # 摘要可能含换行, 帧按行计数会被撑爆
+                one = _row_text(snippet)  # 摘要可能含换行/控制符, 帧按行计数会被撑爆
                 cur = i == self._pick_idx
                 mark = f"{C_PROMPT}>{C_RESET} " if cur else "  "
                 style = C_PROMPT if cur else C_TEXT
@@ -1073,13 +1095,27 @@ class ZanyTui:
             rows.append(f"{C_DIM}↑↓ 选择 · 回车恢复 · esc 取消{C_RESET}")
         # 输入区: 上下两条线无侧边(claude 同款), 逻辑行按宽折成视觉行
         # ambiguous-wide 终端下 ─ 渲染 2 格, 画 w//2 个保持满宽
-        border = "─" * (w // 2 if os.environ.get("ZANY_AMBIGUOUS_WIDE", "") == "1" else w)
+        # 末列不顶满: 整宽行在立即换行型终端会被折成两行, 帧高失配又欠擦
+        border = "─" * ((w // 2 if os.environ.get("ZANY_AMBIGUOUS_WIDE", "") == "1" else w) - 1)
         chunks_per_line = [_split_width(l, w - 2) for l in self.ed.lines]
+        cur_line_vis = _split_width(self.ed.lines[self.ed.cy][:self.ed.cx], w - 2)
         rows.append(f"{C_BORDER}{border}{C_RESET}")
+        # 输入区视觉行封顶: 无标记粘贴(PyCharm/conhost)整段原文进编辑器, 帧高超过
+        # 终端高度后每键重绘必滚屏 —— 输入框狂闪的根因。只画含光标的尾部窗口
+        # (claude 同款), 光标定位按窗口内实画行数重算。
+        # ponytail: 预算 14 行按空闲态留给上下边框/工具条/忙区; 忙区在途工具行很多仍可能超
+        cap = max(3, shutil.get_terminal_size((100, 24)).lines - 14)
+        vis: list[str] = []
         for li, chunks in enumerate(chunks_per_line):
             for ci, chunk in enumerate(chunks):
                 mark = f"{C_TEXT}>{C_RESET} " if (li == 0 and ci == 0) else "  "
-                rows.append(f"{mark}{chunk}{C_RESET}")
+                vis.append(f"{mark}{chunk}{C_RESET}")
+        cur_row = sum(len(c) for c in chunks_per_line[:self.ed.cy]) + len(cur_line_vis) - 1
+        start = max(0, min(len(vis) - cap, cur_row))
+        end = min(len(vis), start + cap)
+        if start:
+            rows.append(f"{C_DIM}… 上略 {start} 行{C_RESET}")
+        rows += vis[start:end]
         rows.append(f"{C_BORDER}{border}{C_RESET}")
         # 工具条
         if self._exit_pending and time.monotonic() - self._exit_pending <= EXIT_WINDOW:
@@ -1109,12 +1145,9 @@ class ZanyTui:
         body = "\n".join(rows) + "\n"
         if self.term.vt:
             # 光标逻辑位(cy,cx) → 视觉行: 贪心折行对前缀一致, 用前缀折行数定位
-            pre = _split_width(self.ed.lines[self.ed.cy][:self.ed.cx], w - 2)
-            row_in = len(pre) - 1
-            rows_below = sum(len(c) for c in chunks_per_line[self.ed.cy + 1:]) \
-                + len(chunks_per_line[self.ed.cy]) - 1 - row_in + 2  # 后续输入行 + 底边线 + 工具条
-            up = rows_below + 1  # 帧尾写完带 \n(光标在工具条下一空行)
-            col = 2 + cells(pre[-1])  # "> " 前缀 2 格
+            row_in = len(cur_line_vis) - 1
+            up = end - 1 - cur_row + 3  # 窗口内光标下方编辑行 + 底边线 + 工具条 + 帧尾空行
+            col = 2 + cells(cur_line_vis[-1])  # "> " 前缀 2 格
             self._park_down = up  # 下次擦帧先原路下移回来, 防重绘整体上浮
             self.term.write(
                 f"{ESC}[?2026h{ESC}[?25l" + erase + body
@@ -1410,7 +1443,8 @@ class ZanyTui:
                 with self._sess_lock:
                     save_session(self.sess_path, self.state["messages"], self.agent.usage,
                                  self.state["marks"], self.workdir, goal=self.state.get("goal"),
-                                 title=self.state["title"])
+                                 title=self.state["title"], archive=self.agent.archive,
+                                 plugin_state=self.agent.plugin_state)
             self.log_write(f"[cyan]📝 已命名: {self.state['title']}[/cyan]")
             return
         if text.lower().startswith("/goal"):
@@ -1518,7 +1552,8 @@ class ZanyTui:
             with self._sess_lock:
                 save_session(self.sess_path, self.state["messages"], self.agent.usage,
                              self.state["marks"], self.workdir, goal=self.state["goal"],
-                             title=self.state.get("title"))
+                             title=self.state.get("title"), archive=self.agent.archive,
+                             plugin_state=self.agent.plugin_state)
         except Exception as e:
             q.put(("line", f"[dim](会话保存失败: {e})[/dim]"))
         self._maybe_auto_title()
@@ -1616,6 +1651,9 @@ class ZanyTui:
         self.sess_path = None
         self.agent.usage = {"input": 0, "output": 0, "calls": 0}
         self.agent._last_prompt_tokens = None
+        self.agent.archive = []  # 新对话不背上一场的压缩原文档案
+        self.agent.plugin_state = {}  # 游标等随会话状态一并清零
+        attach_plugins(self.agent)  # archive 清零后重建插件基线(否则旧游标大于新长度, 压缩不再留痕)
         self._last_tin = 0
         self._erase_frame()
         self.console.print("[dim](新对话, 下轮落盘另起新会话)[/dim]")
@@ -1628,6 +1666,9 @@ class ZanyTui:
         self.state["messages"] = data["messages"]
         self.state["marks"] = data.get("marks", []) or []
         self.state["title"] = data.get("title")
+        self.agent.archive = data.get("archive") or []  # 压缩原文档案接回(旧文件无此键)
+        self.agent.plugin_state = data.get("plugin_state") or {}  # 插件随会话状态捡回
+        attach_plugins(self.agent)  # archive/plugin_state 在 build_agent 后才接回, 重跑 attach 重建基线
         g = data.get("goal")
         self.state["goal"] = g
         if g:
@@ -1721,7 +1762,8 @@ class ZanyTui:
                         self.state["title"] = title
                         save_session(self.sess_path, self.state["messages"], self.agent.usage,
                                      self.state["marks"], self.workdir, goal=self.state.get("goal"),
-                                     title=title)
+                                     title=title, archive=self.agent.archive,
+                                     plugin_state=self.agent.plugin_state)
             except Exception:
                 pass  # ponytail: 标题纯 UI 增强, 失败静默; hermes 会报错上屏, 我们不值当
 
@@ -1779,6 +1821,9 @@ def _headless(argv: list[str]) -> None:
         if sess_path.exists():
             data = load_session_data(sess_path)
             messages = data["messages"]
+            agent.archive = data.get("archive") or []
+            agent.plugin_state = data.get("plugin_state") or {}
+            attach_plugins(agent)  # archive/plugin_state 在 build_agent 后才接回, 重跑 attach 重建基线
             if data.get("usage"):
                 agent.restore(data["usage"])
             print(f"(接着会话 {sess_path.stem}, 已有 {len(messages)} 条)", file=sys.stderr)
@@ -1798,7 +1843,8 @@ def _headless(argv: list[str]) -> None:
     print(text_of(messages[-1]))
     if sess_path is None:
         sess_path = new_session_file(workdir)
-    save_session(sess_path, messages, agent.usage, workdir=workdir)
+    save_session(sess_path, messages, agent.usage, workdir=workdir, archive=agent.archive,
+                 plugin_state=agent.plugin_state)
     u = agent.usage
     print(f"(tokens: in {u['input']:,} / out {u['output']:,}, {u['calls']} calls)", file=sys.stderr)
     print(f"(session: {sess_path.stem})", file=sys.stderr)
