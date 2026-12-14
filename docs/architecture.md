@@ -303,9 +303,15 @@ def maybe_summarize(model, messages, prompt_tokens=None,
   防每轮重试拖垮对话;失败不炸轮次(错误即文本),发 `compact_error` 事件。
 - **超限强压兜底**(hermes overflow error handler 语义):单轮暴涨(如 200k 字符
   工具结果回填)会让 preflight 的"上次真实 tokens"低估本次请求,压缩不触发 →
-  API 直接 413/超长 400,且历史不变重试永远 400 死锁。识别 overflow 类错误后
-  强制压缩一次再重试(run 内限一次防循环烧钱);摘要调用自身也超限则放弃并抛
-  原始错误。强压路径同样把 stale 追加进 archive,原文不丢。
+  API 直接超限(413/超长 400;GLM/vLLM 网关还会把超限报成 500 internal_error,
+  带超长特征文案的同认),且历史不变重试永远超限死锁。识别 overflow 类错误后
+  强制压缩 + 丢弃保留区中间工具输出(drop_intermediate_tool_outputs,原文进
+  archive),再重试一次(run 内限一次防循环烧钱);摘要调用自身也超限则放弃并抛
+  原始错误(摘要 prompt 超 60k est 会整体瘦身,工具结果只留占位行)。
+  强压路径同样把 stale 追加进 archive,原文不丢。报错文案自带真实窗口时
+  (_overflow_window)学下来存 agent._ctx_window,postflight 触发点取
+  min(env 配置, 窗口×比例) —— 网关窗口(如 131k)小于默认配置(200k)时
+  默认触发点永远追不上它的安全输入上限,必须收紧。
 
 ## 7. MCP(core/mcp_loader.py)
 

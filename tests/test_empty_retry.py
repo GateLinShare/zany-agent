@@ -6,9 +6,11 @@ content assistant, 不兜底 = 回合静默无输出。
 - 成功有内容后计数清零(不跨回合累计)
 
 上下文超限兑底(hermes overflow error handler 语义):
-- 模型调用拖 HTTP 413 或带超长特征的 400 → 强制压缩一次再重试(run 限一次)
+- 模型调用拖 HTTP 413, 或带超长特征的 400/500(GLM/vLLM 网关把超限报成
+  500 internal_error)→ 强制压缩 + 丢弃保留区中间工具输出, 再重试(run 限一次)
+- 报错文案自带真实窗口时学下来(agent._ctx_window), postflight 触发点收紧
 - 压缩后 messages 就地改写, 重试成功; 第二次仍超限则原样上抛
-- 非 overflow 异常(如 HTTP 500)不受影响, 照旧上抛
+- 非 overflow 异常(如 HTTP 500 但无超长特征)不受影响, 照旧上抛
 """
 
 import sys
@@ -42,6 +44,14 @@ class OverflowErr(RuntimeError):
 
 def overflow_err():
     return OverflowErr("HTTP 400: invalid_request_error: prompt is too long: 250000 tokens > 200000 maximum")
+
+
+def gw_overflow_err():
+    """GLM/vLLM 网关把超限报成 HTTP 500 internal_error 的真实样本。"""
+    return OverflowErr('HTTP 500: {"type":"error","error":{"type":"internal_error",'
+                       '"message":"This model\'s maximum context length is 131072 tokens. '
+                       'However, you requested 24576 output tokens and your prompt contains '
+                       'at least 106497 input tokens"}}')
 
 
 def empty_turn():
@@ -111,8 +121,27 @@ def test_is_overflow_patterns():
     assert _is_overflow(RuntimeError("HTTP 413: Payload Too Large"))
     assert _is_overflow(RuntimeError("HTTP 400: prompt is too long: 1 tokens > 1 maximum"))
     assert _is_overflow(RuntimeError("HTTP 400: This model's maximum context length is 131072 tokens"))
+    assert _is_overflow(gw_overflow_err())  # 网关 500 internal_error 也算超限
     assert not _is_overflow(RuntimeError("HTTP 400: invalid x-api-key"))
     assert not _is_overflow(RuntimeError("HTTP 500: internal"))
+
+
+def test_overflow_500_gw_compacts_and_learns_window():
+    """网关 500 internal_error: 同样强压重试, 并从报错学到真实窗口。"""
+    a = make_agent(FakeModel([gw_overflow_err(), text_turn("ok")]))
+    msgs = [{"role": "user", "content": "hi " * 50}]
+    evs = list(a.stream(msgs))
+    assert a.model.calls == 2
+    assert msgs[-1]["content"][0]["text"] == "ok"
+    assert any(e[0] == "compact" for e in evs)
+    assert a._ctx_window == 131072
+
+
+def test_overflow_window_parse():
+    from core.loop import _overflow_window
+    assert _overflow_window(gw_overflow_err()) == 131072
+    assert _overflow_window(overflow_err()) == 200000
+    assert _overflow_window(RuntimeError("HTTP 400: invalid")) is None
 
 
 def test_empty_then_success():
@@ -175,6 +204,8 @@ if __name__ == "__main__":
     test_whitespace_text_is_empty()
     test_overflow_compresses_and_retries()
     test_overflow_second_time_raises()
+    test_overflow_500_gw_compacts_and_learns_window()
+    test_overflow_window_parse()
     test_non_overflow_error_untouched()
     test_is_overflow_patterns()
     print("test_empty_retry: all passed")

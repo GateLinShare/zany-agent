@@ -18,6 +18,7 @@
     {"role": "user", "content": f"{SUMMARY_TAG}\\n\\n{summary}"}
 """
 
+import json
 import os
 
 from .messages import est_tokens
@@ -65,8 +66,15 @@ _TURN_PREFIX_PROMPT = """以下消息是一次任务回合的前半段(切分点
 """
 
 # .env 可配(agent.py 先于 core 导入加载): 触发点 = 窗口上限 × 比例, 未配置 0.6
-TRIGGER_TOKENS = int(int(os.environ.get("ANTHROPIC_CONTEXT_TOKENS", 200000))
-                     * float(os.environ.get("COMPACT_TRIGGER_RATIO", 0.6)))
+_RATIO = float(os.environ.get("COMPACT_TRIGGER_RATIO", 0.6))
+TRIGGER_TOKENS = int(int(os.environ.get("ANTHROPIC_CONTEXT_TOKENS", 200000)) * _RATIO)
+
+
+def trigger_for(window: int) -> int:
+    """按真实上下文窗口换算触发点(与 env 配置同式)。窗口从超限报错里学
+    (loop._overflow_window → agent._ctx_window): 默认按 200k 窗口配的触发点
+    (120k)对 131k 窗口的网关永远追不上安全输入上限(~106k), 学到后收紧。"""
+    return int(window * _RATIO)
 
 
 # 摘要末尾机械追加的文件清单(pi compaction 的 read/modified-files 语义):
@@ -160,12 +168,19 @@ def maybe_summarize(
         return False, tokens, est_before, est_before, []
     stale = messages[:cut]
     prev_idx = _prev_summary_idx(stale)
+    # 摘要调用自身也要塞进同一窗口(强压时 stale 可能已逼近窗口): 超 60k est
+    # 就把中间工具输出正文丢弃只留占位行 —— 摘要靠文本块就够还原脉络。
+    # 下限 30k: 测试/小窗口配置把 trigger 设得很小时不至于把摘要饿死。
+    conv = stale if prev_idx is None else stale[prev_idx + 1:]
+    body = _transcript(conv)
+    if len(body) // 3 > min(max(trigger_tokens, 30_000), 60_000):
+        body = _transcript(conv, slim=True)
     if prev_idx is None:  # 首次压缩: 全量提炼
-        prompt = SUMMARY_PROMPT + _transcript(stale)
+        prompt = SUMMARY_PROMPT + body
     else:  # 迭代更新: 旧摘要 PRESERVE, 其后的新对话 ADD/UPDATE 进去
         prompt = (UPDATE_SUMMARY_PROMPT
                   + "<previous>\n" + _msg_text(stale[prev_idx]) + "\n</previous>\n\n"
-                  + "<conversation>\n" + _transcript(stale[prev_idx + 1:]) + "\n</conversation>")
+                  + "<conversation>\n" + body + "\n</conversation>")
     summary = model.complete("", prompt)
     # split-turn: 切点不在回合起点时, 本回合切点前段单独小摘要拼入。
     # ts<=0(整个 stale 就是一个回合)跳过 —— 主摘要已覆盖, 重复摘要纯烧钱。
@@ -186,11 +201,37 @@ def maybe_summarize(
     return True, tokens, est_before, est_tokens(messages), stale
 
 
-def _transcript(msgs: list[dict]) -> str:
-    return "\n".join(
-        f"[{m['role']}] {m['content'] if isinstance(m['content'], str) else _flat(m['content'])}"
-        for m in msgs
-    )
+def drop_intermediate_tool_outputs(messages: list[dict], archive: list[dict]) -> int:
+    """溢出强压的补充手段: 保留区里的"中间"工具输出(非最后一条消息)换占位符。
+
+    maybe_summarize 保尾 keep 条原样 —— 单轮暴涨(巨型 tool_result 回填)正好
+    落在保留区, 只压前段压不掉它, 重试仍会超限。这里把保留区中间的工具输出
+    就地截成占位符(留头 200 字作线索), 原文深拷贝进 archive(压缩不丢原文);
+    最后一条 user 消息是模型还没消费的最新现场, 原样保留。返回改写条数。"""
+    n = 0
+    for m in messages[:-1]:
+        c = m.get("content")
+        if not (isinstance(c, list) and any(
+                isinstance(b, dict) and b.get("type") == "tool_result" for b in c)):
+            continue
+        archive.append(json.loads(json.dumps(m)))  # 先留底再原地改写
+        for b in c:
+            if isinstance(b, dict) and b.get("type") == "tool_result":
+                body = b.get("content", "")
+                body = _flat(body) if isinstance(body, list) else str(body)
+                b["content"] = (f"{body[:200]}\n…(原工具输出共 {len(body)} 字, "
+                                "已因上下文超限丢弃; 需要结果请重跑该工具)")
+        n += 1
+    return n
+
+
+def _transcript(msgs: list[dict], slim: bool = False) -> str:
+    def _one(m: dict) -> str:
+        c = m["content"]
+        if isinstance(c, str):  # slim 下纯文本消息同样截断(超长 user 文本也撑爆 transcript)
+            return _cut(c) if slim else c
+        return _flat(c, slim)
+    return "\n".join(f"[{m['role']}] {_one(m)}" for m in msgs)
 
 
 def _msg_text(m: dict) -> str:
@@ -219,7 +260,7 @@ def _prev_summary_idx(stale: list[dict]) -> int | None:
     return None
 
 
-def _flat(blocks: list) -> str:
+def _flat(blocks: list, slim: bool = False) -> str:
     """压缩用的一维化: thinking 块丢弃, tool_use 只留名字, tool_result 保头尾截断。
     截断保头+保尾而不是只保头: 摘要 prompt 要求保留报错原文/精确值, 错误常在
     结果头部、结论/新输出在尾部, 单头截断正好把精确值砍掉(pi 同款矛盾, 这里调和)。"""
@@ -231,13 +272,19 @@ def _flat(blocks: list) -> str:
         if t == "image":
             parts.append("(图片)")
         elif t == "text":
-            parts.append(b.get("text", ""))
+            text = b.get("text", "")
+            # slim 下文本块与 tool_result 同等待遇(截断保头尾): 撑爆 transcript 的
+            # 除海量工具结果外就是超长 text, 不截则 slim 形同虚设
+            parts.append(_cut(text) if slim else text)
         elif t == "tool_use":
             parts.append(f"(调用工具 {b.get('name')})")
         elif t == "tool_result":
             c = b.get("content", "")
             body = _flat(c) if isinstance(c, list) else str(c)
-            parts.append(f"(工具结果) {_cut(body)}")
+            if slim:  # 摘要调用自身超预算时的兜底: 正文丢弃只留占位
+                parts.append(f"(工具结果, {len(body)} 字, 正文已丢弃)")
+            else:
+                parts.append(f"(工具结果) {_cut(body)}")
     return "\n".join(parts)
 
 

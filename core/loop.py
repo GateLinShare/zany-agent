@@ -10,25 +10,37 @@ import contextlib
 import json
 import os
 import queue
+import re
 import threading
 import time
 from pathlib import Path
 
-from .messages import result_text, tool_uses
+from .messages import est_tokens, result_text, tool_uses
 from .tools import Tool  # 仅类型注解(_safe_run); 工具实例由构造注入
-from .summarize import maybe_summarize
+from .summarize import TRIGGER_TOKENS, drop_intermediate_tool_outputs, maybe_summarize, trigger_for
 
 MAX_TURNS = 40  # 单次 run 的工具轮数上限, 防模型打转烧钱
 
 
 def _is_overflow(e: Exception) -> bool:
     """识别上下文超限类 API 错误(hermes FailoverReason.payload_too_large/
-    context_overflow 的简化版): 413, 或 400 带超长特征文本。
+    context_overflow 的简化版): 413, 或 400/500 带超长特征文本; SSE 流内
+    error 事件(model 层转 "API error: ...")同样识别。网关会把超限报成
+    500 internal_error(GLM/vLLM 实测), 只认 400 会撞墙直接死。
     典型样本: Anthropic "prompt is too long: X tokens > Y maximum",
-    vLLM "maximum context length is X tokens"。"""
+    vLLM "This model's maximum context length is X tokens"。"""
     s = str(e)
-    return "HTTP 413" in s or ("HTTP 400" in s
-                               and any(k in s for k in ("too long", "context length", "maximum context")))
+    if "HTTP 413" in s:
+        return True
+    return (s.startswith("API error") or "HTTP 400" in s or "HTTP 500" in s) \
+        and any(k in s for k in ("too long", "context length", "maximum context"))
+
+
+def _overflow_window(e: Exception) -> int | None:
+    """从超限报错里抠出真实窗口(报错文案自带): 学一次存 agent._ctx_window,
+    本会话 postflight 触发点随之收紧(见 _compact_step), 不必每次撞墙。"""
+    m = re.search(r"maximum context length is (\d+)|(\d+) maximum", str(e))
+    return int(m.group(1) or m.group(2)) if m else None
 
 
 class AbortError(Exception):
@@ -83,6 +95,8 @@ class Agent:
         self._empty_retries = 0
         # overflow 强压重试(hermes overflow error handler): 一次 run 只试一次
         self._overflow_retried = False
+        # 从超限报错学到的真实上下文窗口(None=未知): postflight 触发点随之收紧
+        self._ctx_window: int | None = None
 
     @property
     def _interrupt_requested(self) -> str | None:
@@ -234,19 +248,27 @@ class Agent:
                 elif not self._overflow_retried and _is_overflow(e):
                     # 上下文超限兜底(hermes overflow error handler 语义): 单轮暴涨
                     # (如 200k 字符工具输出回填)会让 preflight 用"上次真实 tokens"
-                    # 低估本次请求, 压缩不触发 → API 400; 历史不变, 重试永远 400 死锁。
-                    # 对策: 强制压缩一次再重试(run 内限一次, 防循环烧钱);
-                    # 摘要调用自身也超限时放弃并抛原始错误。此时 messages 尾部
-                    # 要么是 user(tool_result) 要么是首轮 user, 均闭合, 压缩不破坏配对。
+                    # 低估本次请求, 压缩不触发 → API 超限(413/400; GLM/vLLM 网关
+                    # 报成 500 internal_error 也认); 历史不变, 重试永远超限死锁。
+                    # 对策: 强制压缩 + 丢弃保留区中间工具输出, 再重试一次(run 内
+                    # 限一次, 防循环烧钱); 摘要调用自身也超限时放弃并抛原始错误。
+                    # 此时 messages 尾部要么是 user(tool_result) 要么是首轮 user,
+                    # 均闭合, 压缩不破坏配对。
                     self._overflow_retried = True
+                    w = _overflow_window(e)
+                    if w:
+                        self._ctx_window = w  # 报错文案自带真实窗口, 学一次
                     try:
-                        _, _, _, est_after, stale = maybe_summarize(
+                        _, _, _, _, stale = maybe_summarize(
                             self.model, messages, trigger_tokens=1 << 62)
                     except Exception:
                         raise e from None
                     self.archive.extend(stale)  # 强压同样不丢原文
-                    self.reset_tool_ledger()  # 摘要改写掉旧 read 结果, 行为账本同步失效
-                    yield ("compact", 0, est_after)
+                    # 保留区中间工具输出也丢弃(单轮暴涨的巨输出正好落在尾部,
+                    # 只压 stale 压不掉): 原文进 archive, 重试请求才有真实余量
+                    drop_intermediate_tool_outputs(messages, self.archive)
+                    self.reset_tool_ledger()  # 摘要/丢弃改写掉旧 read 结果, 行为账本同步失效
+                    yield ("compact", 0, est_tokens(messages))
                     continue
                 else:
                     raise
@@ -431,9 +453,14 @@ class Agent:
         """
         if self._compact_dead or self._ineffective >= 2:
             return []
+        # 触发点: env 配置与学到的真实窗口取小 —— 网关窗口(如 131k)小于默认
+        # 配置(200k)时, 默认触发点永远追不上它的安全输入上限, 必须收紧
+        trigger = min(TRIGGER_TOKENS, trigger_for(self._ctx_window)) if self._ctx_window \
+            else TRIGGER_TOKENS
         try:
             compressed, tokens, est_before, est_after, stale = maybe_summarize(
-                self.model, messages, prompt_tokens=self._last_prompt_tokens)
+                self.model, messages, prompt_tokens=self._last_prompt_tokens,
+                trigger_tokens=trigger)
         except Exception as e:  # 压缩失败不炸轮次 —— 错误即文本
             if self._interrupt_requested:  # 打断引发的 abort 错误不是摘要故障, 不熔断
                 return []
