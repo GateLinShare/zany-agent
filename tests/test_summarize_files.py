@@ -21,6 +21,42 @@ class FakeModel:
         return "## Goal\n测试"
 
 
+def test_slim_transcript_when_huge():
+    """stale 本身逼近窗口时(海量累积/超长 text), 摘要调用输入整体截断瘦身
+    (工具结果只留占位行), 保证摘要调用自身也塞得进同一窗口。"""
+    long_body = "E" * 100000
+    text, _, model = _compact([
+        {"role": "user", "content": "go " + long_body},
+        {"role": "assistant", "content": [_tool_use("execute", "run.sh", 9)]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t9", "content": long_body}]},
+        {"role": "user", "content": "继续"},
+    ])
+    prompt = model.prompts[0]
+    assert "(工具结果, " in prompt and "正文已丢弃" in prompt
+    assert "…(省略" in prompt and len(prompt) < 5000  # 超长 text 与结果正文都断了
+
+
+def test_drop_intermediate_tool_outputs():
+    """强压补充手段: 保留区中间工具输出换占位符(留头 200), 原文深拷贝进 archive,
+    最后一条消息(模型未消费的最新现场)不动。"""
+    from core.summarize import drop_intermediate_tool_outputs
+    big = "B" * 5000
+    msgs = [
+        {"role": "user", "content": "go"},
+        {"role": "assistant", "content": [_tool_use("read_file", "a.py", 1)]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": big}]},
+        {"role": "assistant", "content": [_tool_use("execute", "run.sh", 2)]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t2", "content": "最新结果"}]},
+    ]
+    archive = []
+    assert drop_intermediate_tool_outputs(msgs, archive) == 1
+    tr1 = msgs[2]["content"][0]["content"]
+    assert "已因上下文超限丢弃" in tr1 and big not in tr1 and len(tr1) < 400
+    assert msgs[4]["content"][0]["content"] == "最新结果"  # 最后一条不动
+    assert archive[0]["content"][0]["content"] == big      # 原文归档
+    assert archive[0] is not msgs[2]                        # 深拷贝, 改写不串
+
+
 def _tool_use(name, path, i):
     return {"type": "tool_use", "id": f"t{i}", "name": name, "input": {"path": path}}
 
@@ -137,6 +173,8 @@ if __name__ == "__main__":
     test_update_carry()
     test_no_files()
     test_result_truncation_keeps_tail()
+    test_slim_transcript_when_huge()
+    test_drop_intermediate_tool_outputs()
     test_split_turn_adds_progress_section()
     test_split_turn_skipped()
     print("ok")
