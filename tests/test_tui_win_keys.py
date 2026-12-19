@@ -9,12 +9,20 @@ return None 但下圈 _pend 非空跳过 getwch → 第二段永远无人取 →
 修为前缀后当场补取。msvcrt 路径的 VT 序列解析分支是错误归因产物, 已删。
 """
 
+import os
 import queue
 import sys
-import os
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from core.tui import Term
+
+# 直跑脚本(模块级断言), 仅 Windows 有意义: pytest 下模块级 skip, 非 Windows 直跑退出
+if os.name != "nt":
+    if "pytest" in sys.modules:
+        import pytest
+        pytest.skip("Windows 读键层自检(需 msvcrt): python3 tests/test_tui_win_keys.py",
+                    allow_module_level=True)
+    raise SystemExit("skip: 仅 Windows")
 
 
 def _key(pend: str) -> str:

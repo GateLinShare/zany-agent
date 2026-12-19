@@ -14,7 +14,13 @@ import sys
 import termios
 import time
 
-import pyte
+try:
+    import pyte  # noqa: F401 — 真机 pty 回归依赖, 直跑按文档 uv run --with pyte
+except ImportError:
+    if "pytest" in sys.modules:
+        import pytest
+        pytest.skip("pyte 未装: uv run --with pyte tests/test_tui_pty.py", allow_module_level=True)
+    raise
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 

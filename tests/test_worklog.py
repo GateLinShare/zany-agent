@@ -31,11 +31,31 @@ def _msg(role, text):
 
 
 def _reset(tmp):
+    global _TMP
+    _TMP = str(tmp)  # 当前隔离目录(direct-run 由 main 的 _reset 设置; pytest 由 fixture)
     W._agent = None
     W._processed = 0
     W._compactions = 0
     W._q = queue.Queue(maxsize=W.MAX_QUEUE)
     W._worklog_dir = lambda: Path(tmp) / "worklog"
+
+
+_TMP = ""
+
+try:
+    import pytest
+except ImportError:  # 直跑(python3 tests/test_worklog.py)无 pytest
+    pytest = None
+
+if pytest is not None:
+    @pytest.fixture(autouse=True)
+    def _isolate(tmp_path):
+        """pytest 跑法下逐用例隔离(直跑由 main() 手工做同样的事)"""
+        os.environ["ZANY_WORKLOG_PROMPT"] = str(tmp_path / "p.md")
+        (tmp_path / "p.md").write_text("PROMPT-XYZ", encoding="utf-8")
+        _reset(tmp_path)
+        yield
+        os.environ.pop("ZANY_WORKLOG_PROMPT", None)
 
 
 def _capture_into(captured):
@@ -133,7 +153,7 @@ def test_failure_keeps_cursor():
     assert W._processed == 0, "失败不推进游标, 下次触发自动补"
 
 
-def test_queue_full_drop(tmp):
+def test_queue_full_drop():
     W._q = queue.Queue(maxsize=1)
     W._on_event(("compact", 1, 1))
     W._on_event(("compact", 2, 2))  # 满, 丢弃并落日志
@@ -164,14 +184,14 @@ def test_full_mode():
     assert "全量重蒸馏" in captured["user"]
 
 
-def test_background_thread(tmp):
+def test_background_thread():
     """register 起的 worker 真跑通: 工具提交 → 后台执行 → 游标推进。"""
     agent = FakeAgent()
     W.attach(agent)
     agent.archive.append(_msg("user", "后台素材"))
     done = threading.Event()
     W._run_subagent = lambda a, s, u: done.set()
-    tool = W.register(str(tmp))[0]
+    tool = W.register(_TMP)[0]
     assert tool.name == "worklog"
     ack = tool.run({})
     assert "已提交后台生成" in ack
@@ -196,13 +216,13 @@ def main():
             _reset(d)
             test_failure_keeps_cursor()
             _reset(d)
-            test_queue_full_drop(d)
+            test_queue_full_drop()
             _reset(d)
             test_prompt_injection()
             _reset(d)
             test_full_mode()
             _reset(d)
-            test_background_thread(d)
+            test_background_thread()
         finally:
             os.environ.pop("ZANY_WORKLOG_PROMPT", None)
     print("ok")
