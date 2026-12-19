@@ -65,16 +65,25 @@ _TURN_PREFIX_PROMPT = """以下消息是一次任务回合的前半段(切分点
 直接输出记录正文。
 """
 
-# .env 可配(agent.py 先于 core 导入加载): 触发点 = 窗口上限 × 比例, 未配置 0.6
-_RATIO = float(os.environ.get("COMPACT_TRIGGER_RATIO", 0.6))
+# .env 可配(agent.py 先于 core 导入加载): 触发点 = 窗口上限 × 比例。
+# 两层水位(claude-code 分层语义): shed 水位(0.7)先清老工具输出(免费),
+# 压缩水位(0.8)才动用摘要 LLM —— shed 兼着, 摘要压缩就能推迟到高位触发。
+_RATIO = float(os.environ.get("COMPACT_TRIGGER_RATIO", 0.8))
+SHED_RATIO = float(os.environ.get("SHED_TRIGGER_RATIO", 0.7))
 TRIGGER_TOKENS = int(int(os.environ.get("ANTHROPIC_CONTEXT_TOKENS", 200000)) * _RATIO)
+SHED_TRIGGER_TOKENS = int(int(os.environ.get("ANTHROPIC_CONTEXT_TOKENS", 200000)) * SHED_RATIO)
 
 
 def trigger_for(window: int) -> int:
     """按真实上下文窗口换算触发点(与 env 配置同式)。窗口从超限报错里学
     (loop._overflow_window → agent._ctx_window): 默认按 200k 窗口配的触发点
-    (120k)对 131k 窗口的网关永远追不上安全输入上限(~106k), 学到后收紧。"""
+    对小窗口的网关永远追不上安全输入上限, 学到后收紧。"""
     return int(window * _RATIO)
+
+
+def shed_trigger_for(window: int) -> int:
+    """shed 水位, 与 trigger_for 同式(学到真实窗口后同步收紧)。"""
+    return int(window * SHED_RATIO)
 
 
 # 摘要末尾机械追加的文件清单(pi compaction 的 read/modified-files 语义):
@@ -142,11 +151,14 @@ def maybe_summarize(
     prompt_tokens: int | None = None,
     trigger_tokens: int = TRIGGER_TOKENS,
     keep: int = 20,
+    transcript_path: str | None = None,
 ) -> tuple[bool, int, int, int, list[dict]]:
     """超阈值时改写 messages(原地)为 [user(摘要)] + 尾部 keep 条。
 
     prompt_tokens: 上一次响应的真实 prompt token 数(含 cache 桶);
     None 时用 est_tokens 粗估。
+    transcript_path: 本会话文件路径, 摘要末尾带指路行(claude-code 语义:
+    摘要必然丢细节, 告诉模型完整原文归档在哪, 可自行翻档); None 不带。
     返回 (是否压缩, 判定用 token, 压缩前 est, 压缩后 est, stale)。
     stale = 被摘要替换掉的原消息(未压缩时空表) —— 调用方拿去归档
     (loop.archive → 会话文件 archive 键), 压缩不丢原文(pi 语义)。
@@ -197,30 +209,43 @@ def maybe_summarize(
     read, mod = _extract_file_ops(stale)
     mod |= prev_mod
     summary += _format_files(sorted((read | prev_read) - mod), sorted(mod))
-    messages[:] = [{"role": "user", "content": f"{SUMMARY_TAG}\n\n{summary}"}] + messages[cut:]
+    # transcript 指路(claude-code compaction 的 "full transcript at <path>" 语义):
+    # 摘要必然丢细节, 指明原文归档位置, 模型要精确值可自行 read_file 翻档
+    note = (f"\n\n(被压缩替换的完整对话原文归档在本会话文件 {transcript_path} "
+            "的 archive 键, 需要精确细节可用 read_file 查看)") if transcript_path else ""
+    messages[:] = [{"role": "user", "content": f"{SUMMARY_TAG}\n\n{summary}{note}"}] + messages[cut:]
     return True, tokens, est_before, est_tokens(messages), stale
 
 
-def drop_intermediate_tool_outputs(messages: list[dict], archive: list[dict]) -> int:
-    """溢出强压的补充手段: 保留区里的"中间"工具输出(非最后一条消息)换占位符。
+def drop_intermediate_tool_outputs(
+        messages: list[dict], archive: list[dict], keep_recent: int = 1) -> int:
+    """把末尾 keep_recent 条之外的老工具输出(非最后一条消息)换占位符。三处共用:
 
-    maybe_summarize 保尾 keep 条原样 —— 单轮暴涨(巨型 tool_result 回填)正好
-    落在保留区, 只压前段压不掉它, 重试仍会超限。这里把保留区中间的工具输出
-    就地截成占位符(留头 200 字作线索), 原文深拷贝进 archive(压缩不丢原文);
-    最后一条 user 消息是模型还没消费的最新现场, 原样保留。返回改写条数。"""
+    ① shed 层(claude-code microcompact 语义, keep_recent=3 个工具回合=6) ——
+    超 shed 水位时免费瘦身, 摘要压缩因此能推迟到更高水位;
+    ② 常规压缩的保尾区 —— maybe_summarize 只把前段换成摘要, 尾部 keep 条里的
+    老 tool_result 原样躺着会一直占窗口;
+    ③ 溢出强压 —— 单轮暴涨(巨型 tool_result 回填)正好落在保留区, 只压前段
+    压不掉它, 重试仍会超限。
+    占位符留头 200 字作线索, 原文深拷贝进 archive(压缩不丢原文); 已是占位符的
+    不重复处理(shed 每轮都可能跑, 防重复归档空转); 返回改写条数。"""
+    end = max(len(messages) - max(keep_recent, 1), 0)
     n = 0
-    for m in messages[:-1]:
+    for m in messages[:end]:
         c = m.get("content")
         if not (isinstance(c, list) and any(
                 isinstance(b, dict) and b.get("type") == "tool_result" for b in c)):
             continue
+        stale_blocks = [b for b in c if isinstance(b, dict) and b.get("type") == "tool_result"
+                        and "已因上下文压缩丢弃" not in str(b.get("content", ""))]
+        if not stale_blocks:  # 全是占位符: 不归档不改写
+            continue
         archive.append(json.loads(json.dumps(m)))  # 先留底再原地改写
-        for b in c:
-            if isinstance(b, dict) and b.get("type") == "tool_result":
-                body = b.get("content", "")
-                body = _flat(body) if isinstance(body, list) else str(body)
-                b["content"] = (f"{body[:200]}\n…(原工具输出共 {len(body)} 字, "
-                                "已因上下文超限丢弃; 需要结果请重跑该工具)")
+        for b in stale_blocks:
+            body = b.get("content", "")
+            body = _flat(body) if isinstance(body, list) else str(body)
+            b["content"] = (f"{body[:200]}\n…(原工具输出共 {len(body)} 字, "
+                            "已因上下文压缩丢弃; 需要结果请重跑该工具)")
         n += 1
     return n
 

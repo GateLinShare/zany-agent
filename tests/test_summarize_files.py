@@ -37,8 +37,8 @@ def test_slim_transcript_when_huge():
 
 
 def test_drop_intermediate_tool_outputs():
-    """强压补充手段: 保留区中间工具输出换占位符(留头 200), 原文深拷贝进 archive,
-    最后一条消息(模型未消费的最新现场)不动。"""
+    """保尾区/强压共用的工具输出瘦身: 中间工具输出换占位符(留头 200),
+    原文深拷贝进 archive, 最后一条消息(模型未消费的最新现场)不动。"""
     from core.summarize import drop_intermediate_tool_outputs
     big = "B" * 5000
     msgs = [
@@ -51,7 +51,7 @@ def test_drop_intermediate_tool_outputs():
     archive = []
     assert drop_intermediate_tool_outputs(msgs, archive) == 1
     tr1 = msgs[2]["content"][0]["content"]
-    assert "已因上下文超限丢弃" in tr1 and big not in tr1 and len(tr1) < 400
+    assert "已因上下文压缩丢弃" in tr1 and big not in tr1 and len(tr1) < 400
     assert msgs[4]["content"][0]["content"] == "最新结果"  # 最后一条不动
     assert archive[0]["content"][0]["content"] == big      # 原文归档
     assert archive[0] is not msgs[2]                        # 深拷贝, 改写不串

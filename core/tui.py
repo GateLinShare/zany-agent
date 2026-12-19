@@ -1466,6 +1466,7 @@ class ZanyTui:
             self.mcp_stamp = config_stamp()
             try:
                 self.agent = build_agent(self.workdir)
+                self.agent.session_path = self.sess_path  # 重建后接回会话指路
                 if self.state["goal"]:
                     attach_goal(self.agent, self.state["goal"])
                 self._q.put(("line", "[dim](检测到 mcp_servers.json 变更, 已重载 MCP 工具)[/dim]"))
@@ -1522,6 +1523,8 @@ class ZanyTui:
                     q.put(("usage", ev[1]))
                 elif kind == "compact":
                     q.put(("line", f"[dim]🗜 上下文压缩: {fmt_tokens(ev[1])} → ~{fmt_tokens(ev[2])} tokens[/dim]"))
+                elif kind == "shed":
+                    q.put(("line", f"[dim]🧹 清理旧工具输出 {ev[1]} 条 → ~{fmt_tokens(ev[2])} tokens[/dim]"))
                 elif kind == "interrupted":
                     q.put(("line", f"[yellow]⚡ 已打断: {ev[1]}[/yellow]"))
                 elif kind == "compact_error":
@@ -1548,6 +1551,7 @@ class ZanyTui:
         })
         if self.sess_path is None:
             self.sess_path = new_session_file(self.workdir)
+            self.agent.session_path = self.sess_path  # 压缩摘要指路用
         try:
             with self._sess_lock:
                 save_session(self.sess_path, self.state["messages"], self.agent.usage,
@@ -1649,6 +1653,7 @@ class ZanyTui:
             detach_goal(self.agent)
         self.state["goal"] = None
         self.sess_path = None
+        self.agent.session_path = None  # 旧会话文件的 archive 不再指路
         self.agent.usage = {"input": 0, "output": 0, "calls": 0}
         self.agent._last_prompt_tokens = None
         self.agent.archive = []  # 新对话不背上一场的压缩原文档案
@@ -1675,6 +1680,7 @@ class ZanyTui:
             attach_goal(self.agent, g)
             self.log_write(f"[cyan]🎯 goal 恢复[{g['status']}] 第 {g['turns_used']}/{g['max_turns']} 轮: {g['objective']}[/cyan]")
         self.sess_path = path
+        self.agent.session_path = path  # 压缩摘要指路用
         if data.get("usage"):
             self.agent.restore(data["usage"])
         tin = self.agent.usage.get("last_in") or est_tokens(
@@ -1830,6 +1836,9 @@ def _headless(argv: list[str]) -> None:
         else:
             print(f"(新会话 {sess_path.stem})", file=sys.stderr)
     messages = messages + [{"role": "user", "content": prompt}]
+    if sess_path is None:  # 新会话先定路径: 压缩摘要要指路"原文在本会话文件"
+        sess_path = new_session_file(workdir)
+    agent.session_path = sess_path
     import signal as _sig
 
     def _sigint(signum, frame):
@@ -1841,8 +1850,6 @@ def _headless(argv: list[str]) -> None:
     if agent.was_interrupted:
         print("(已打断, 以上是收到的部分内容)", file=sys.stderr)
     print(text_of(messages[-1]))
-    if sess_path is None:
-        sess_path = new_session_file(workdir)
     save_session(sess_path, messages, agent.usage, workdir=workdir, archive=agent.archive,
                  plugin_state=agent.plugin_state)
     u = agent.usage

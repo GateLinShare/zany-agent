@@ -16,4 +16,7 @@ release/dist/
  
 # 本地草稿: 临时脚本(tmp/) 与 commit message 载体(GBK 乱码规避) 
 tmp/ 
-tmp-commit-msg.txt 
+tmp-commit-msg.txt
+
+# worklog 插件运行时产物(留痕 md 在 ~/.zany/worklog, 项目内只落错误日志)
+worklog/ 
