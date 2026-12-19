@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 非 bash 调用(sh/dash)转交 bash 重跑: 本脚本用 pipefail 等 bash 语法
 [ -n "$BASH_VERSION" ] || exec bash "$0" "$@"
-# zany 一键部署(非 docker): uv(缺则装) + uv sync + 浏览器内核 + 全局命令 zany
+# zany 一键部署(非 docker): uv(缺则装) + uv sync + 全局命令 zany; 浏览器内核为可选件不随部署强制安装
 # 用法: bash deploy.sh   (在 fresh clone 上即可跑, python/依赖均由 uv 管理)
 set -euo pipefail
 
@@ -37,14 +37,14 @@ fi
 echo "[2/4] uv sync --all-extras"
 uv sync --all-extras
 
-# 3/4 浏览器内核: 浏览器属 develop 增量(master 无 core/plugins/browser.py, 跳过); assets 自带 zip, 离线可装; 已装过就跳过
+# 3/4 浏览器内核: 可选件, 部署不强制安装——没有浏览器模块/不想要浏览器时完全不碰 playwright;
+# 已装过只提示状态。需要浏览器能力时手动跑: bash install_browser.sh
 if [ ! -f core/plugins/browser.py ]; then
-  echo "[3/4] 本分支无浏览器模块, 跳过内核安装"
+  echo "[3/4] 本分支无浏览器模块, 跳过"
 elif ls .pw-browsers/chromium_headless_shell-1228/*/chrome-headless-shell >/dev/null 2>&1; then
-  echo "[3/4] 浏览器内核已装, 跳过"
+  echo "[3/4] 浏览器内核已装"
 else
-  echo "[3/4] 安装浏览器内核"
-  bash install_browser.sh
+  echo "[3/4] 浏览器内核未装(可选): 需要时手动跑 bash install_browser.sh"
 fi
 
 # 4/4 全局命令: 代码路径固定到本 checkout, 调用时的 cwd 即 agent 工作目录。
