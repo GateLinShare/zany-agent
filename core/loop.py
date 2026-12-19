@@ -17,7 +17,9 @@ from pathlib import Path
 
 from .messages import est_tokens, result_text, tool_uses
 from .tools import Tool  # 仅类型注解(_safe_run); 工具实例由构造注入
-from .summarize import TRIGGER_TOKENS, drop_intermediate_tool_outputs, maybe_summarize, trigger_for
+from .summarize import (SHED_TRIGGER_TOKENS, TRIGGER_TOKENS,
+                        drop_intermediate_tool_outputs, maybe_summarize,
+                        shed_trigger_for, trigger_for)
 
 MAX_TURNS = 40  # 单次 run 的工具轮数上限, 防模型打转烧钱
 
@@ -75,6 +77,9 @@ class Agent:
         # 插件随会话落盘的状态(worklog 游标等): save_session 原样写进顶层
         # plugin_state 键, resume 捡回 —— 插件自己不感知会话文件路径。
         self.plugin_state: dict = {}
+        # 会话文件路径(压缩摘要末尾指路"原文在本文件 archive 键"): tui/headless
+        # 建会话后回填; None = 未落盘(如无头首跑), 摘要不带指路行
+        self.session_path = None
         # 打断标志(hermes agent.interrupt): UI 线程置位, loop 在事件间隙协作式停下。
         # 标志住 dict 槽(单键读写原子, 无需锁): 子代理与主代理共享同一 dict,
         # task 工具在途时主对话打断能传导进子代理的检查点 a/b/c。无共享时自建。
@@ -260,7 +265,8 @@ class Agent:
                         self._ctx_window = w  # 报错文案自带真实窗口, 学一次
                     try:
                         _, _, _, _, stale = maybe_summarize(
-                            self.model, messages, trigger_tokens=1 << 62)
+                            self.model, messages, trigger_tokens=1 << 62,
+                            transcript_path=self.session_path)
                     except Exception:
                         raise e from None
                     self.archive.extend(stale)  # 强压同样不丢原文
@@ -447,7 +453,7 @@ class Agent:
         self._last_prompt_tokens = usage.get("last_in") or None
 
     def _compact_step(self, messages: list[dict]) -> list[tuple]:
-        """压缩步: 判定(真实优先/est 兜底) → 摘要改写。带两层保护:
+        """压缩步: shed 水位先免费瘦身 → 仍超压缩水位才摘要改写。带两层保护:
         - 防抖(hermes #14690): 压缩后降幅 <10% 连续两次 → 放弃, 防无限压缩循环
         - 熔断(hermes 600s 冷却的简化): 摘要 LLM 失败一次就停, 防每轮重试拖垮对话
         """
@@ -455,24 +461,50 @@ class Agent:
             return []
         # 触发点: env 配置与学到的真实窗口取小 —— 网关窗口(如 131k)小于默认
         # 配置(200k)时, 默认触发点永远追不上它的安全输入上限, 必须收紧
-        trigger = min(TRIGGER_TOKENS, trigger_for(self._ctx_window)) if self._ctx_window \
-            else TRIGGER_TOKENS
+        window = self._ctx_window
+        trigger = min(TRIGGER_TOKENS, trigger_for(window)) if window else TRIGGER_TOKENS
+        shed_trigger = min(SHED_TRIGGER_TOKENS, shed_trigger_for(window)) if window \
+            else SHED_TRIGGER_TOKENS
+        # 判定取 真实值/est 的较大者: 单轮暴涨(巨型工具输出回填)后, "上次真实
+        # tokens"低估本次请求, 只看真实值会压晚了 —— 白吃一次超限报错再靠强压
+        # 重试兜底。est(字符/3)偏高估, 错往"提前压缩"方向, 保守方向正确;
+        # 防抖仍同口径 est vs est, 不受影响。
+        est_now = est_tokens(messages)
+        judge = max(self._last_prompt_tokens, est_now) if self._last_prompt_tokens else est_now
+        events: list[tuple] = []
+        if judge > shed_trigger:
+            # shed 层(claude-code microcompact 语义): 免费的首选手段 —— 清掉最近
+            # 3 个工具回合(6 条)之前的老 tool_result 正文(换占位符, 原文归档),
+            # 不重写历史零 LLM 成本, 摘要压缩因此能推迟到更高水位; 清不出东西
+            # (全是新鲜输出/已清过)静默跳过
+            cleared = drop_intermediate_tool_outputs(messages, self.archive, keep_recent=6)
+            if cleared:
+                est_now = est_tokens(messages)
+                self.reset_tool_ledger()  # 旧 read 结果被改写, 去重账本同步失效
+                events.append(("shed", cleared, est_now))
+        # 摘要压缩判定: shed 发生时 real 含已丢弃内容会高估, 改用 shed 后 est
+        # (下一请求的真实近似); 未 shed 维持 max(真实, est)
         try:
             compressed, tokens, est_before, est_after, stale = maybe_summarize(
-                self.model, messages, prompt_tokens=self._last_prompt_tokens,
-                trigger_tokens=trigger)
+                self.model, messages, prompt_tokens=est_now if events else judge,
+                trigger_tokens=trigger, transcript_path=self.session_path)
         except Exception as e:  # 压缩失败不炸轮次 —— 错误即文本
             if self._interrupt_requested:  # 打断引发的 abort 错误不是摘要故障, 不熔断
-                return []
+                return events
             self._compact_dead = True
-            return [("compact_error", str(e))]
+            return events + [("compact_error", str(e))]
         if not compressed:
-            return []
+            return events
         self.archive.extend(stale)  # 被压原文归档(压缩改写掉的部分, 见 __init__ 注释)
+        # 保尾区老工具输出瘦身: 摘要只换掉前段, 尾部 keep 条里的老 tool_result
+        # 原样躺着一直占窗口 —— 与 shed 同语义(保最近 3 个工具回合), 原文进 archive
+        drop_intermediate_tool_outputs(messages, self.archive, keep_recent=6)
+        est_after = est_tokens(messages)
         self.reset_tool_ledger()  # 摘要改写掉旧 read 结果, 行为账本(去重 stub)必须同步失效
         # 防抖同口径: est vs est(真实值与 est 差一个 system+tools 的量, 不能混比)
         self._ineffective = self._ineffective + 1 if est_after >= est_before * 0.9 else 0
-        return [("compact", tokens, est_after)]
+        events.append(("compact", tokens, est_after))
+        return events
 
     def invoke(self, messages: list[dict]) -> list[dict]:
         for _ in self.stream(messages):

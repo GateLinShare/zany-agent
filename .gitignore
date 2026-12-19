@@ -23,3 +23,6 @@ gateway/.gateway.log
 gateway/.gateway.pid
 gateway/channels/.seen_msgids
 gateway/cron_jobs.json
+
+# worklog 插件运行时产物(留痕 md 在 ~/.zany/worklog, 项目内只落错误日志)
+worklog/

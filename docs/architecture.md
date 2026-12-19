@@ -232,7 +232,7 @@ checkpointer。改写式的结果天然就在 messages 里,落盘/恢复零额�
 尾部原样保留区",回放/落盘零转换。`maybe_summarize` 一次调用做完七步:
 
 ```
-压缩前 messages: [u1, a1(tool_use), u2(tool_result), ... , u30]   超过 120k 阈值
+压缩前 messages: [u1, a1(tool_use), u2(tool_result), ... , u30]   超过 160k 阈值
                                               ┆
                  stale = u1..u10(将被摘要)  ┆  保留区 = 尾部 20 条(不动)
                                               ┆
@@ -240,12 +240,22 @@ checkpointer。改写式的结果天然就在 messages 里,落盘/恢复零额�
 会话文件:        {"messages": [...], "archive": [u1..a10, ...]}   原文搬家不丢
 ```
 
-1. **触发判定**:优先用上一次响应的真实 prompt_tokens(loop 从 `message_start`/
-   `message_delta` 抓的 usage);None 时(会话恢复首轮/GLM 不回 usage)回落
-   字符数/3 粗估 —— 字符数天然高估,往"提前压缩"方向错,保守方向正确。阈值 =
+0. **shed 层(claude-code microcompact 语义,2026-12-30 增)**:摘要压缩是分钟级
+   LLM 调用且必然丢细节,所以先过一道**免费**层 —— 超 shed 水位(窗口×0.7)就把
+   最近 3 个工具回合(6 条)之前的老 tool_result 正文换成占位符(留头 200 字 +
+   "需要结果请重跑",原文进 archive),零 LLM 成本不重写历史;清不出东西(全是新鲜
+   输出/已清过,防重复归档)静默跳过。摘要压缩因此能推迟到更高水位:压缩水位 =
+   窗口×0.8(claude-code auto-compact 83.5% 同思路,它也是靠 microcompact 兜着)。
+1. **触发判定**:取 上一次响应真实 prompt_tokens 与 字符数/3 粗估 的**较大者**
+   (est 兑底且防单轮暴涨:巨型工具输出回填后,上次真实值会低估本次请求,取 max
+   保证回填后下一轮请求前就压,不白吃一次超限报错;est 偏高估,错往"提前压缩"
+   方向,保守方向正确)。None 时(会话恢复首轮/GLM 不回 usage)只用 est。阈值 =
    窗口上限 × 比例(`ANTHROPIC_CONTEXT_TOKENS` / `COMPACT_TRIGGER_RATIO`,
-   默认 200k × 0.6 = 120k),不引 tokenizer,粗粒度本来就够。循环开头 preflight
-   判一次(给恢复的超长会话兜底),每轮收尾 postflight 再判(正常路径)。
+   默认 200k × 0.8 = 160k;shed 水位同式 `SHED_TRIGGER_RATIO` 默认 0.7),
+   不引 tokenizer,粗粒度本来就够。循环开头 preflight 判一次(给恢复的超长会话
+   兜底),每轮收尾 postflight 再判(正常路径)。**shed 发生的那一轮判定改用
+   shed 后 est** —— 此时"上次真实值"含已丢弃内容会高估,shed 后 est 才是下一
+   请求的真实近似。
 2. **算切分点**:`cut = len(messages) - keep`,再向后滑动跳过 tool_result 开头的
    消息 —— 切分点不能落在工具调用对中间,否则 tool_result 进了摘要区、tool_use
    留在保留区,API 直接报孤儿结果错误。
@@ -262,15 +272,23 @@ checkpointer。改写式的结果天然就在 messages 里,落盘/恢复零额�
    拼在主摘要后 —— 长任务回合被腰斩后不丢"这轮干到哪"的现场感。切点在回合起点
    或整个 stale 就是一个回合时跳过,零额外开销;前段摘要失败只降级,不连累主摘要。
 7. **回写与归档**:messages 原地变成 `[摘要] + 保留区`;摘要正文 = SUMMARY_TAG
-   前缀 + 模型产出 + 机器追加的 Read/Modified Files 节(见 §6.2.1)。被替换掉的
+   前缀 + 模型产出 + 机器追加的 Read/Modified Files 节(见 §6.2.1)+ 会话文件
+   指路行(带 session_path 时,claude-code "full transcript at <path>" 语义:摘要
+   必然丢细节,告知原文归档位置,模型要精确值可自行 read_file 翻档)。被替换掉的
    原消息(stale)作为返回值交给 loop,追加进 `agent.archive` 随会话落盘 ——
    **压缩是搬家而非删除**:二次压缩时旧摘要消息也进 archive,archive 就是完整
    时间线,想恢复全量按序拼回即可。archive 只写不读:迭代更新喂的是上次摘要,
    不是全量(否则摘要调用自己变 120k 请求);重蒸馏入口等摘要劣化实锤再建。
+8. **保尾区瘦身**:摘要只换掉前段,保尾 keep 条里的老 tool_result 原样躺着会
+   一直占窗口 —— 压缩回写后把保尾区最近 3 个工具回合之外的 tool_result 就地
+   换成占位符(留头 200 字 + "需要结果请重跑"),原文同样进 archive。与 shed 层、
+   溢出强压共用 `drop_intermediate_tool_outputs`(keep_recent 参数:shed/压缩
+   传 3 个工具回合=6,溢出强压传默认 1 尽量多腾地方)。
 
 ```python
 def maybe_summarize(model, messages, prompt_tokens=None,
-                    trigger_tokens=TRIGGER_TOKENS, keep=20):
+                    trigger_tokens=TRIGGER_TOKENS, keep=20,
+                    transcript_path=None):
     ...
     return (是否压缩, 判定用token, 压缩前est, 压缩后est, stale原文)
 ```
@@ -306,7 +324,8 @@ def maybe_summarize(model, messages, prompt_tokens=None,
   API 直接超限(413/超长 400;GLM/vLLM 网关还会把超限报成 500 internal_error,
   带超长特征文案的同认),且历史不变重试永远超限死锁。识别 overflow 类错误后
   强制压缩 + 丢弃保留区中间工具输出(drop_intermediate_tool_outputs,原文进
-  archive),再重试一次(run 内限一次防循环烧钱);摘要调用自身也超限则放弃并抛
+  archive),再重试一次(run 内限一次防循环烧钱);shed 层守不住这种落在最近
+  3 回合内的暴涨 —— 强压是它退化后的最后手段。摘要调用自身也超限则放弃并抛
   原始错误(摘要 prompt 超 60k est 会整体瘦身,工具结果只留占位行)。
   强压路径同样把 stale 追加进 archive,原文不丢。报错文案自带真实窗口时
   (_overflow_window)学下来存 agent._ctx_window,postflight 触发点取

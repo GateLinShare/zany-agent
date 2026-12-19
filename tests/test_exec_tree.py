@@ -48,7 +48,7 @@ def test_timeout_kills_whole_tree():
     out = _tool().run({"command": "timeout 300 sleep 3017 & timeout 300 sleep 3029; wait",
                        "timeout": 2})
     assert "命令超时" in out, out
-    leftovers = _cmdline_hits("3017", "3029")
+    leftovers = _cmdline_hits("sleep 3017", "sleep 3029")
     assert not leftovers, f"孤儿残留: {leftovers}"
 
 
