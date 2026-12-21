@@ -101,3 +101,11 @@
 **修复**: 收尾也限 5s(`communicate(timeout=5)`)，收不回就放弃并在超时文本标注"(输出管道未收回: 可能有常驻子进程仍持有管道)"，让模型下一步自查服务状态而不是无限等。复现/回归: `tests/test_exec_pipe_holder.py`(cmd `start /b` 孙进程拄管道 25s，旧代码陪葬 25s，新代码 ~8s 返回)。
 
 **排查手记**: 管道拄住面验证过两则——① PowerShell `Start-Process` 不带 `-RedirectStandardOutput` 走 ShellExecuteEx，不继承句柄，不是泄漏源；② cmd 的 `start /b` 全量继承，是标准复现手段。另：Windows PID 会复用，"进程存在"不等于"还是当初那个进程"，确认身份要校验启动时间/命令行。
+
+## 2026-12-21 execute 多行命令在 Windows 静默只执行首行（假阴性）
+
+**现象**: 模型发多行 `python -c "...\n..."`，工具回 `(无输出)`、exit 0；把空结果读成"没匹配到"，grep 也因此假阴性。
+
+**根因**: Windows 下 `shell=True` 落到 `cmd.exe /c`，cmd 对含换行的命令串只解析执行第一行，其余行**静默丢弃**（不报错、exit 0）。Linux 走 `/bin/sh -c` 多行合法，不受影响。`grep/head/ls` 报"不是内部或外部命令"是同一根因的另一面：包装器是 cmd 不是 bash。
+
+**修复**: `run()` 入口 Windows 下检测 `\n`/`\r` 直接拒绝执行，回提示让模型单行化（`&&` 连接、python -c 用分号）或先落脚本文件再单行执行。回归: `tests/test_exec_tree.py::test_windows_rejects_multiline`。

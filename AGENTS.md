@@ -39,7 +39,7 @@ core/
 | **打断靠 shutdown** | `ChatModel.abort()` 对 httpx 连接池逐 socket `shutdown(SHUT_RDWR)`——`close(fd)` 唤不醒另一线程阻塞中的 recv（实测 15s 不醒）；覆盖流中 stalled 和等响应头（TTFB，GLM 长上下文首包 40s+）两个卡点。摸的是 httpcore 私有结构，升级 httpcore 后打断失效先查 model.py abort |
 | **MCP 快速认输** | pypi 不通环境 uvx 会卡几分钟：probe 15s、工具调用 60s 超时跳过；TUI 先起、MCP 后台补挂（失败服务器每 60s 重试，5 分钟窗口，失败落盘 ~/.zany/mcp-errors.log）；工具名 `mcp__<server>__<tool>` 前缀防跨服务器重名；配置在 `~/.zany/mcp_servers.json`（不入 git，各 checkout 共享）。rea-dispatcher 代码在 develop 仓 `mcp-servers/rea-dispatcher/`（克隆即用，见 docs/mcp-setup.md；develop 独有，master 不收） |
 | **模块名避让** | core/ 下文件名禁止叫 mcp.py、json.py 这类与三方包同名——`python core/tui.py` 直启时 core/ 进 sys.path[0]，会把自己 import 成 SDK（mcp.py 改名 mcp_loader.py 的教训，2026-11-12） |
-| **工具防爆层** | 输出截断 200k 字符保头 40%+尾 60%（错误在头、新输出在尾）、execute 超长全量落盘给路径、ls/read 上限提示带精确值、edit BOM/CRLF 透明；行为熔断账本 `_Ledger` 挂 Tool.ledger，压缩后 `loop.reset_tool_ledger()` 清空——都是提示不是阻断，把"你在循环里"喂给模型 |
+| **工具防爆层** | 输出截断 200k 字符保头 40%+尾 60%（错误在头、新输出在尾）、execute 超长全量落盘给路径、ls/read 上限提示带精确值、edit BOM/CRLF 透明；Windows 下 execute 拒绝含换行的命令（cmd /c 只执行首行、其余静默丢弃 → 假阴性，2026-12-21），回提示让模型单行化或落脚本文件；行为熔断账本 `_Ledger` 挂 Tool.ledger，压缩后 `loop.reset_tool_ledger()` 清空——都是提示不是阻断，把"你在循环里"喂给模型 |
 | **goal 模式** | `/goal <目标>` 设目标后宿主自动续跑(codex ext/goal 语义, 不要 judge)。状态真身是 tui 侧 dict, 每轮末尾注入投影 user 消息(压缩免疫); update_goal(complete/blocked/paused) 申报; 预算 GOAL_MAX_TURNS 耗尽转 paused, 打断/异常轮不续。落盘会话 JSON 顶层 `goal` 键; 优先级: 排队用户文本 > cron > goal |
 | **回合侧账 marks** | Thought/tool 计数是运行时局部变量 → 会话文件顶层 `marks=[{at, thought, tools}]`, at=回合结束时消息条数做对齐锚；锚失配(压缩改写后)静默跳过；老会话文件无 marks |
 | **密钥不入库** | `.env` 不进 git，键清单在 `env.example`（新机 `cp env.example .env` 后填密钥） |

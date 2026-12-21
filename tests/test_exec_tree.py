@@ -58,6 +58,15 @@ def test_heredoc_still_works():
     assert "heredoc-ok" in out, out
 
 
+def test_windows_rejects_multiline():
+    """Windows cmd 包装器对多行命令只执行首行且静默丢弃 → 必须拒绝并指路, 不许假成功。"""
+    if os.name != "nt":  # POSIX sh 多行合法(heredoc 等), 见 test_heredoc_still_works
+        return
+    out = _tool().run({"command": "echo AAA\necho BBB", "timeout": 10})
+    assert "多行" in out, out
+    assert "AAA" not in out, f"守卫没生效, 命令仍被执行了: {out}"
+
+
 def test_pipeline_stdin_still_works():
     """管道喂 stdin 不受 DEVNULL 影响: 管道由 sh 建立。"""
     out = _tool().run({"command": "echo piped | cat", "timeout": 10})
@@ -66,7 +75,8 @@ def test_pipeline_stdin_still_works():
 
 if __name__ == "__main__":
     for fn in (test_stdin_devnull, test_timeout_kills_whole_tree,
-               test_heredoc_still_works, test_pipeline_stdin_still_works):
+               test_heredoc_still_works, test_pipeline_stdin_still_works,
+               test_windows_rejects_multiline):
         fn()
         print(f"ok {fn.__name__}")
     print("all pass")
