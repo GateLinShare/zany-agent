@@ -152,6 +152,7 @@ def maybe_summarize(
     trigger_tokens: int = TRIGGER_TOKENS,
     keep: int = 20,
     transcript_path: str | None = None,
+    overhead_tokens: int = 0,
 ) -> tuple[bool, int, int, int, list[dict]]:
     """超阈值时改写 messages(原地)为 [user(摘要)] + 尾部 keep 条。
 
@@ -164,7 +165,7 @@ def maybe_summarize(
     (loop.archive → 会话文件 archive 键), 压缩不丢原文(pi 语义)。
     防抖对比必须同口径(est vs est); 判定值可以是真实 prompt_tokens。
     """
-    est_before = est_tokens(messages)
+    est_before = est_tokens(messages) + overhead_tokens
     tokens = prompt_tokens if prompt_tokens is not None else est_before
     if tokens <= trigger_tokens:
         return False, tokens, est_before, est_before, []
@@ -214,7 +215,7 @@ def maybe_summarize(
     note = (f"\n\n(被压缩替换的完整对话原文归档在本会话文件 {transcript_path} "
             "的 archive 键, 需要精确细节可用 read_file 查看)") if transcript_path else ""
     messages[:] = [{"role": "user", "content": f"{SUMMARY_TAG}\n\n{summary}{note}"}] + messages[cut:]
-    return True, tokens, est_before, est_tokens(messages), stale
+    return True, tokens, est_before, est_tokens(messages) + overhead_tokens, stale
 
 
 def drop_intermediate_tool_outputs(
