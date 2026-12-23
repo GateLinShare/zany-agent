@@ -62,7 +62,7 @@ from core.messages import text_of  # noqa: F401  (tui/eval 从这取)
 from core.model import ChatModel, make_client
 from core.plugins import attach_plugins, load_plugins
 from core.skills import skill_section
-from core.subagent import make_task_tool
+from core.subagent import TaskBoard, make_task_tool
 from core.tools import builtin_tools
 
 SYSTEM_PROMPT = f"""你是一个编码助手, 在当前工作目录内完成用户的编码任务。
@@ -77,8 +77,9 @@ SYSTEM_PROMPT = f"""你是一个编码助手, 在当前工作目录内完成用�
 个人协作偏好、用户纠正过你的事写进真实路径 {user_memory_path()}
 (不存在就创建, 每条一行带日期, 不进任何项目仓库),
 用真实绝对路径 write_file/edit_file 写。
-task 工具派 general-purpose 子代理独立跑子任务(检索、批量评测等),
-适合量大或可并行的活, 主对话保留结论即可。"""
+task 工具派 general-purpose 子代理后台跑子任务(检索、批量评测等), 立即返回不阻塞:
+派完可继续其他工作或直接收尾, 子代理完成后结果自动回填成新消息; 量大/可并行的活同批多派几个。
+需要用户拍板的活让子代理在结论里写明待决事项, 收到回填后转述给用户, 用 retry_of 接力重派。"""
 
 
 def prompt_packs() -> str:
@@ -102,7 +103,7 @@ def prompt_packs() -> str:
 STYLE_PROMPT = SYSTEM_PROMPT + "\n\n" + prompt_packs()
 
 
-def build_agent(workdir: str, with_mcp: bool = True):
+def build_agent(workdir: str, with_mcp: bool = True, task_board: "TaskBoard | None" = None):
     model = ChatModel(os.environ["ANTHROPIC_MODEL"])
     max_turns = int(os.environ.get("MAX_TURNS", "40"))  # 单轮工具轮数上限, 防打转烧钱
     tools = builtin_tools(workdir)
@@ -110,10 +111,13 @@ def build_agent(workdir: str, with_mcp: bool = True):
     if with_mcp:
         tools += load_mcp_tools()  # 阻塞(每台最多 PROBE_TIMEOUT); TUI 传 False 后台补
     interrupt_flag: dict = {}  # 主/子代理共享打断标志(见 core/subagent.py)
+    board = task_board if task_board is not None else TaskBoard()  # 任务簿随会话/tui 存活
     tools.append(make_task_tool(model, STYLE_PROMPT, workdir, [],
-                                shared_interrupt=interrupt_flag))  # ponytail: 子代理不载 MCP, 够用再说
+                                shared_interrupt=interrupt_flag, board=board))
     agent = Agent(model, STYLE_PROMPT + skill_section(workdir), tools, workdir,
                   max_turns=max_turns, shared_interrupt=interrupt_flag)
+    agent.task_board = board  # 宿主(tui/headless)读回填、落盘快照都用它
+    agent._interrupt_hooks.append(board.abort_all)  # 打断同步 abort 在途子代理流
     attach_plugins(agent)  # 插件可选 attach: 拿 agent 引用/挂事件监听(worklog)
     return agent
 

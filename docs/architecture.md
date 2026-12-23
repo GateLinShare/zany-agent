@@ -14,9 +14,9 @@ core/
   loop.py         ★ agent loop:流式聚合 → 派发工具 → 回填 → 循环 + 压缩/超限兜底(约 430 行)
   model.py        模型薄封装:裸 httpx 直调 /v1/messages + 手解 SSE(不引 anthropic SDK——导入重, Windows 冷启动 6s→0.4s); 流式转发/非流式补全(压缩用)
   tools.py        Tool 统一形态 + 五内置工具(ls/read_file/write_file/edit_file/execute)
-  subagent.py     task 子代理工具(make_task_tool, 递归在构造处掐死)
+  subagent.py     task 子代理工具(任务簿+异步派工, 递归在构造处掐死)
   summarize.py    上下文压缩(改写式):摘要改写 messages, 原文交 loop 归档进会话 archive 键
-  sessions.py     会话持久化:Anthropic 原生 dict 直接 JSON 落盘(顶层扩展键 title/marks/goal/archive/plugin_state)
+  sessions.py     会话持久化:Anthropic 原生 dict 直接 JSON 落盘(顶层扩展键 title/marks/goal/tasks/archive/plugin_state)
   mcp_loader.py   MCP 工具加载(单次连接即用即走)
   skills.py       skills 清单注入 system prompt(渐进披露)
   goal.py         goal 模式:续跑投影 prompt + update_goal 工具(状态真身在 tui)
@@ -42,14 +42,19 @@ release/          构建/发布统一目录:build.sh(构建当前平台)、insta
 ## 2. agent 组装(core/agent.py)
 
 ```python
-build_agent(workdir, with_mcp=True):
+build_agent(workdir, with_mcp=True, task_board=None):
     model = ChatModel(os.environ["ANTHROPIC_MODEL"])
     tools = builtin_tools(workdir)
     tools += load_plugins(workdir)                   # .env 的 ZANY_PLUGINS 选装能力插件
     tools += load_mcp_tools()                        # with_mcp=False 时 TUI 后台补
+    board = task_board or TaskBoard()                # 任务簿随会话/tui 存活
     tools.append(make_task_tool(model, STYLE_PROMPT, workdir, [],
-                                shared_interrupt=interrupt_flag))  # 子代理不载 MCP; 打断标志主/子共享
-    return Agent(model, STYLE_PROMPT + skill_section(workdir), tools, workdir, ...)
+                                shared_interrupt=interrupt_flag, board=board))
+                                                    # 子代理不载 MCP; 任务簿异步派工
+    agent = Agent(..., shared_interrupt=interrupt_flag)
+    agent.task_board = board                         # 宿主读回填/落盘快照
+    agent._interrupt_hooks.append(board.abort_all)   # 打断同步砸在途子代理流
+    return agent
 ```
 
 - **system prompt 每轮现拼**:`Agent._system()` 每轮重读 `workdir/AGENTS.md` 拼进
@@ -132,6 +137,8 @@ loop 在三处检查点协作式停下:每轮开始、流式循环的 SSE 事件
   (mcp 60s / execute 已被杀,上限有界)。
 
 Ctrl+C 两段式:第一次置打断标志协作收尾,第二次恢复 SIG_DFL 硬退。
+`_interrupt_hooks` 在 interrupt() 时同步回调(如任务簿 abort_all 砸在途子代理流,
+见 §4.4)。
 
 ### 3.5 token 账本(hermes sessions 表语义)
 
@@ -191,11 +198,20 @@ class Tool:
 
 ### 4.4 task 子代理工具(core/subagent.py)
 
-`make_task_tool()` 把"再建一个 Agent 实例"本身包装成工具:
+`make_task_tool()` 把"再建一个 Agent 实例"本身包装成工具, 跑在**任务簿 + 异步派工**模式上:
 
 - 子代理拿到和主代理同一套内置工具,**唯独没有 task 和 MCP** —— 递归在构造处掐死;
-- 输入只有一个 `prompt`,输出只有结论文本(`text_of(最后一条)`)—— 中间过程全部
-  留在子代理的消息列表里,主对话只保留结论,不污染上下文;
+- 输入只有一个 `prompt`,输出只有一句受理回执 —— 实际执行在后台线程, 子代理是
+  独立 Agent 实例,中间过程不进主对话;
+- **任务簿(TaskBoard)** 是状态真身: `[{id, title, prompt, status, result, collected}]`,
+  随会话落盘(顶层 `tasks` 键), 并发上限 `TASK_CONCURRENCY`(默认 3, 超出排队);
+  `status ∈ running/done/failed/blocked/interrupted`, 失败转文本不抛异常;
+- **回填(Orca 信箱语义)**: 任务终态后由宿主(TUI 空闲 tick / turn_finished 优先级链,
+  headless 同理)合成 `<task_result>` user 消息续跑主对话;
+  优先级: 忙时插话 > task 回填 > cron > goal;
+- **打断传导**: 主对话 `Agent.interrupt()` 触发 `_interrupt_hooks` → 任务簿
+  `abort_all()` 砸在途子代理流; 被打断任务标 `interrupted`, 已回填不重复;
+  resume 时遗留 `running` 状态标 `interrupted` 收尾(进程重启无人续跑);
 - 适合检索、批量评测这类量大或可并行的活。
 
 ## 5. 模型层(core/model.py)
@@ -356,6 +372,8 @@ BaseException(防吞 Ctrl-C);工具名带 `mcp__<server>__<tool>` 前缀(pi/herm
     变量,Anthropic 消息里没有;`at` = 回合结束时的消息条数做对齐锚,恢复回放按回合
     分组对齐,锚失配(压缩改写后)静默跳过;老会话文件无 marks;
   - `goal`:goal 模式状态(见 §9.4),`/resume` 捡回;
+  - `tasks`:任务簿快照 `[{id, title, prompt, status, result, collected}]`(见 §4.4);
+    resume 时遗留 running 标 interrupted 收尾,已回填(collected)不重复回填;
   - `archive`:历次压缩被摘要替换掉的原消息(含旧摘要消息本身),只写不读 —— 压缩
     是搬家而非删除,原文随会话留档可回溯/重蒸馏(见 §6.2);旧会话文件缺 key 读空。
 - `/resume`(TUI 内嵌高亮行弹层:↑↓ 选、回车恢复、esc 取消)/ `core/tui.py -r [id]`
@@ -418,7 +436,9 @@ cat prompt.txt | uv run core/tui.py -p    # prompt 走 stdin
 
 无头模式单次 invoke、不起 UI、不挂 cron,支持 Ctrl+C 两段式打断;工单 watcher 等
 后台调用走这条路径,下一轮把 stderr 里的 session id 传回 `-r` 即可多轮续聊。
-评测同走此路径:`eval/main.py` 读 `eval/cases.jsonl` 在临时目录跑 agent 断言判分。
+子代理任务簿在无头模式同样工作:轮间空闲检查捞终态任务回填续跑,直到无未回填
+任务才收尾落盘。评测同走此路径:`eval/main.py` 读 `eval/cases.jsonl` 在临时目录
+跑 agent 断言判分。
 
 ### 9.1 评测体系(eval/ 四层)
 

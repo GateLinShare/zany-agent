@@ -80,6 +80,8 @@ class Agent:
         # 会话文件路径(压缩摘要末尾指路"原文在本文件 archive 键"): tui/headless
         # 建会话后回填; None = 未落盘(如无头首跑), 摘要不带指路行
         self.session_path = None
+        # 打断时的宿主钩子(如 task 任务簿 abort 在途子代理流): interrupt() 同步回调, 异常吞掉
+        self._interrupt_hooks: list = []
         # 打断标志(hermes agent.interrupt): UI 线程置位, loop 在事件间隙协作式停下。
         # 标志住 dict 槽(单键读写原子, 无需锁): 子代理与主代理共享同一 dict,
         # task 工具在途时主对话打断能传导进子代理的检查点 a/b/c。无共享时自建。
@@ -132,6 +134,9 @@ class Agent:
         abort = getattr(self.model, "abort", None)
         if abort:
             abort()
+        for fn in self._interrupt_hooks:
+            with contextlib.suppress(Exception):
+                fn()
 
     def clear_interrupt(self) -> None:
         if self._owns_interrupt:  # 子代理共享主对话的标志: 它的 stream 首尾清理不能把主对话的打断抹掉

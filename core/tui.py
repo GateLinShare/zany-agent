@@ -50,6 +50,7 @@ from core.goal import (
     continuation_prompt,
     detach_goal,
 )
+from core.subagent import backfill_text, TaskBoard
 
 # ---- 渲染约定(与 tui.py 同源: hermes 盒子/折叠/token 三件套 + claude 配色) ----
 REASONING_LINES = 3
@@ -919,6 +920,9 @@ class ZanyTui:
                  term: Term | None = None, console: Console | None = None):
         self.workdir = workdir
         self.agent = agent or build_agent(workdir, with_mcp=False)  # MCP 后台补, 界面秒起
+        # 后台子代理任务簿(core/subagent.py): 与 task 工具闭包共享同一引用,
+        # 回合间隙把完成结果回填成 user 消息唤醒主对话(Orca 信箱语义)
+        self.task_board = getattr(self.agent, "task_board", None)
         self.state = {"messages": [], "marks": [], "goal": None, "title": None}
         self._sess_lock = threading.Lock()  # 轮末落盘 / 标题线程回写互斥, 防旧快照覆盖新消息
         self._turn_ok = False
@@ -1334,6 +1338,8 @@ class ZanyTui:
                     self._np_flush()  # 流尾无换行的粘贴(短文本/IME 串): 静默超时放回
                 if self.busy and self._th is not None and not self._th.is_alive():
                     self._finish_turn()
+                elif not self.busy and self._task_backfill():
+                    pass  # 空闲期后台任务完成: 回填唤醒主对话(事件驱动, 不轮询模型)
                 if self._dirty or self.busy:
                     self._render_frame()
                     self._dirty = False
@@ -1444,7 +1450,8 @@ class ZanyTui:
                     save_session(self.sess_path, self.state["messages"], self.agent.usage,
                                  self.state["marks"], self.workdir, goal=self.state.get("goal"),
                                  title=self.state["title"], archive=self.agent.archive,
-                                 plugin_state=self.agent.plugin_state)
+                                 plugin_state=self.agent.plugin_state,
+                                 tasks=self.task_board.snapshot() if self.task_board else None)
             self.log_write(f"[cyan]📝 已命名: {self.state['title']}[/cyan]")
             return
         if text.lower().startswith("/goal"):
@@ -1465,7 +1472,7 @@ class ZanyTui:
         if config_stamp() != self.mcp_stamp:
             self.mcp_stamp = config_stamp()
             try:
-                self.agent = build_agent(self.workdir)
+                self.agent = build_agent(self.workdir, task_board=self.task_board)  # 任务簿跨重建存活
                 self.agent.session_path = self.sess_path  # 重建后接回会话指路
                 if self.state["goal"]:
                     attach_goal(self.agent, self.state["goal"])
@@ -1557,7 +1564,8 @@ class ZanyTui:
                 save_session(self.sess_path, self.state["messages"], self.agent.usage,
                              self.state["marks"], self.workdir, goal=self.state["goal"],
                              title=self.state.get("title"), archive=self.agent.archive,
-                             plugin_state=self.agent.plugin_state)
+                             plugin_state=self.agent.plugin_state,
+                             tasks=self.task_board.snapshot() if self.task_board else None)
         except Exception as e:
             q.put(("line", f"[dim](会话保存失败: {e})[/dim]"))
         self._maybe_auto_title()
@@ -1581,12 +1589,30 @@ class ZanyTui:
         self._dirty = True
         self.turn_finished()
 
+    def _task_backfill(self) -> bool:
+        """已完成的子代理任务回填成 user 消息唤醒主对话(Orca 信箱回填语义)。
+        返回是否触发了续跑。优先级: 排队用户文本 > task 回填 > cron > goal。"""
+        if not self.task_board:
+            return False
+        done = self.task_board.uncollected()
+        if not done:
+            return False
+        self.task_board.mark_collected([it["id"] for it in done])
+        icon = {"done": "📥", "failed": "⚠", "blocked": "⏸", "interrupted": "⚡"}
+        for it in done:
+            self.log_write(f"{icon.get(it['status'], '📥')} [cyan]{it['id']}[/cyan] "
+                           f"{it['status']}: {it['title']}")
+        self.run_turn(backfill_text(done))
+        return True
+
     def turn_finished(self) -> None:
-        """忙时插话(steer) > cron 唤醒 > goal 续跑。"""
+        """忙时插话(steer) > task 回填 > cron 唤醒 > goal 续跑。"""
         if self._queued_text:
             queued, self._queued_text = self._queued_text, None
             self.chat_line("user", queued)
             self.run_turn(queued)
+            return
+        if self._task_backfill():
             return
         while not self.wakeup.empty():
             prompt = self.wakeup.get()
@@ -1653,6 +1679,8 @@ class ZanyTui:
             detach_goal(self.agent)
         self.state["goal"] = None
         self.sess_path = None
+        if self.task_board:
+            self.task_board.load([])  # 新对话清任务簿(running 线程的 finish 找不到 id 自动丢弃)
         self.agent.session_path = None  # 旧会话文件的 archive 不再指路
         self.agent.usage = {"input": 0, "output": 0, "calls": 0}
         self.agent._last_prompt_tokens = None
@@ -1676,6 +1704,11 @@ class ZanyTui:
         attach_plugins(self.agent)  # archive/plugin_state 在 build_agent 后才接回, 重跑 attach 重建基线
         g = data.get("goal")
         self.state["goal"] = g
+        if self.task_board:
+            self.task_board.load(data.get("tasks") or [])  # 任务簿捡回; running→interrupted 不回填
+            stale = [it for it in self.task_board.snapshot() if it["status"] == "interrupted"]
+            if stale:
+                self.log_write(f"[yellow]⚠ {len(stale)} 个后台任务随上次进程中断(task_1...), 可 retry_of 重派[/yellow]")
         if g:
             attach_goal(self.agent, g)
             self.log_write(f"[cyan]🎯 goal 恢复[{g['status']}] 第 {g['turns_used']}/{g['max_turns']} 轮: {g['objective']}[/cyan]")
@@ -1769,7 +1802,8 @@ class ZanyTui:
                         save_session(self.sess_path, self.state["messages"], self.agent.usage,
                                      self.state["marks"], self.workdir, goal=self.state.get("goal"),
                                      title=title, archive=self.agent.archive,
-                                     plugin_state=self.agent.plugin_state)
+                                     plugin_state=self.agent.plugin_state,
+                                     tasks=self.task_board.snapshot() if self.task_board else None)
             except Exception:
                 pass  # ponytail: 标题纯 UI 增强, 失败静默; hermes 会报错上屏, 我们不值当
 
@@ -1847,11 +1881,28 @@ def _headless(argv: list[str]) -> None:
 
     _sig.signal(_sig.SIGINT, _sigint)
     agent.invoke(messages)
+    # 后台子代理续跑(Orca 信箱语义): 主轮结束后等任务收工, 回填唤醒接着跑, 到没有未决任务为止。
+    # ponytail: 无头模式没有空闲事件循环, 用轮询 join; 会话中断时 running 任务落盘可 resume 重派。
+    while not agent.was_interrupted:
+        board = getattr(agent, "task_board", None)
+        if board is None:
+            break
+        while board.running():
+            time.sleep(0.2)
+        done = board.uncollected()
+        if not done:
+            break
+        board.mark_collected([it["id"] for it in done])
+        for it in done:
+            print(f"({it['id']} {it['status']}: {it['title']})", file=sys.stderr)
+        messages.append({"role": "user", "content": backfill_text(done)})
+        agent.invoke(messages)
     if agent.was_interrupted:
         print("(已打断, 以上是收到的部分内容)", file=sys.stderr)
     print(text_of(messages[-1]))
     save_session(sess_path, messages, agent.usage, workdir=workdir, archive=agent.archive,
-                 plugin_state=agent.plugin_state)
+                 plugin_state=agent.plugin_state,
+                 tasks=getattr(agent, "task_board", None) and agent.task_board.snapshot())
     u = agent.usage
     print(f"(tokens: in {u['input']:,} / out {u['output']:,}, {u['calls']} calls)", file=sys.stderr)
     print(f"(session: {sess_path.stem})", file=sys.stderr)

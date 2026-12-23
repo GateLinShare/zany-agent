@@ -16,6 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from core.loop import Agent
+from core.subagent import TaskBoard, make_task_tool
 from core.tools import Tool, builtin_tools
 
 
@@ -134,10 +135,17 @@ def test_interrupt_reaches_subagent():
     不会把子任务整个跑完(子代理 owns_interrupt=False, 不清共享标志)。"""
     from core.subagent import make_task_tool
     shared: dict = {}
-    tt = make_task_tool(FakeModel([]), "", tempfile.mkdtemp(), [], shared_interrupt=shared)
+    board = TaskBoard()
+    tt = make_task_tool(FakeModel([]), "", tempfile.mkdtemp(), [], shared_interrupt=shared, board=board)
     shared["reason"] = "主对话已打断"
     out = tt.run({"prompt": "hi"})
-    assert out == "hi", f"子代理应在轮首检查点立即中断, 实际: {out!r}"
+    assert "已派工" in out, f"异步派工应立即返回, 实际: {out!r}"
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 5 and board.uncollected() == []:
+        time.sleep(0.05)
+    done = board.uncollected()
+    assert done and done[0]["status"] == "interrupted", done
+    assert done[0]["result"] == "hi", done[0]["result"]
 
 
 def test_normal_turn_unaffected():
