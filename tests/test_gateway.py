@@ -198,7 +198,7 @@ def test_cron_tick_fires_once_per_slot():
 def test_router_roundtrip(tmp_path=None):
     """mock 渠道+agent: submit → 读盘/建agent/跑/写盘 → 回发; /new 清会话。"""
     import os
-    import agent as agent_mod
+    import core.agent as agent_mod
     import gateway.router as R
 
     real_backend = os.environ.get("AGENT_BACKEND")  # 防宿主 .env 带入 codex 让本测真调 LLM
