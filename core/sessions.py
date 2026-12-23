@@ -39,6 +39,7 @@ def save_session(
     title: str | None = None,
     archive: list | None = None,
     plugin_state: dict | None = None,
+    tasks: list | None = None,
 ) -> None:
     path.parent.mkdir(exist_ok=True)
     data = {
@@ -60,6 +61,8 @@ def save_session(
         data["goal"] = goal  # goal 模式状态(objective/status/turns), /resume 捡回
     if plugin_state:
         data["plugin_state"] = plugin_state  # 插件随会话状态(worklog 游标等), resume 捡回
+    if tasks:
+        data["tasks"] = tasks  # 后台子代理任务簿(core/subagent.py TaskBoard), resume 捡回
     if title:
         data["title"] = title  # 会话标题(模型自动生成或 /title 手动), /resume 列表展示
     path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
