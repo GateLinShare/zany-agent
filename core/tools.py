@@ -356,6 +356,14 @@ def _execute_tool(workdir, ledger) -> Tool:
 
     def run(args: dict) -> str:
         command, t = args["command"], int(args.get("timeout", EXEC_TIMEOUT))
+        # Windows 包装器是 cmd.exe: 含换行的命令只解析执行第一行, 其余行被静默丢弃
+        # (无报错、exit 0 → 空输出被当成"没匹配", 假阴性; 2026-12-21 实测)。
+        # 不执行, 直接把正确姿势喂给模型(Linux shell=True 走 /bin/sh -c 多行合法, 不拦)。
+        if os.name == "nt" and ("\n" in command or "\r" in command):
+            return ("错误: Windows 包装器是 cmd.exe, 多行命令只会执行第一行"
+                    "(其余行被静默丢弃, 不报错, 极易得到假结果)。\n"
+                    "改用: ①单行命令(用 && 连接; python -c 用分号); "
+                    "②多行逻辑先用 write_file 写成脚本文件, 再单行执行。")
         # start_new_session: 子进程自成会话, 超时/打断按 SID 杀整树(pi bash.ts 语义)。
         # stdin=DEVNULL: 不继承终端 —— ffmpeg 这类读交互 stdin 的命令拿到 EOF
         # 直接干活, 而不是永久阻塞把超时击杀变哑(它抓 SIGTERM 优雅退出, 卡在
