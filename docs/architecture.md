@@ -462,7 +462,7 @@ registry —— `.env` 的 `ZANY_PLUGINS` 开关 + Python import 就是全部仪
 - 重依赖走 pyproject extras(master 默认不装,import 失败即该工具缺席);
 - 热更:`ZANY_PLUGINS_RELOAD=1` 时每次 load_plugins 先清 pyc 再 reload(防同秒
   同大小改动拿旧字节码),供 gateway 长驻宿主"改插件文件 → 新会话即用新代码";
-- 重依赖插件文件只在 develop(browser/peers/restart),master 只留 loader 与约定。
+- 重依赖插件(browser/peers/restart)随分支合一进 master, loader 插件缝不变。
 
 ## 11. 分发(frozen + npm)
 
