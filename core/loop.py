@@ -15,7 +15,7 @@ import threading
 import time
 from pathlib import Path
 
-from .messages import est_tokens, result_text, tool_uses
+from .messages import est_tokens, est_text_tokens, result_text, tool_uses
 from .tools import Tool  # 仅类型注解(_safe_run); 工具实例由构造注入
 from .summarize import (SHED_TRIGGER_TOKENS, TRIGGER_TOKENS,
                         drop_intermediate_tool_outputs, maybe_summarize,
@@ -151,6 +151,13 @@ class Agent:
     def _schemas(self) -> list[dict]:
         return [t.schema() for t in self.tools.values()]
 
+    def _overhead_tokens(self) -> int:
+        """system prompt + tools schema 的固定 token 开销, 每轮现量: AGENTS.md/
+        USER.md 每轮重读、MCP 后台补挂/插件中途挂载都会变, 不缓存零成本
+        (两次字符串长度统计)。est 判定与显示统一含上它, 才和真实账单同口径。"""
+        return est_text_tokens(self._system()) + est_text_tokens(
+            json.dumps(self._schemas(), ensure_ascii=False))
+
     def stream(self, messages: list[dict]):
         """_stream 的事件出口: 每个事件同步通知 listeners(零耗时约定, 见 __init__)。"""
         for ev in self._stream(messages):
@@ -274,7 +281,7 @@ class Agent:
                     # 只压 stale 压不掉): 原文进 archive, 重试请求才有真实余量
                     drop_intermediate_tool_outputs(messages, self.archive)
                     self.reset_tool_ledger()  # 摘要/丢弃改写掉旧 read 结果, 行为账本同步失效
-                    yield ("compact", 0, est_tokens(messages))
+                    yield ("compact", 0, est_tokens(messages) + self._overhead_tokens())
                     continue
                 else:
                     raise
@@ -469,7 +476,8 @@ class Agent:
         # tokens"低估本次请求, 只看真实值会压晚了 —— 白吃一次超限报错再靠强压
         # 重试兜底。est(字符/3)偏高估, 错往"提前压缩"方向, 保守方向正确;
         # 防抖仍同口径 est vs est, 不受影响。
-        est_now = est_tokens(messages)
+        overhead = self._overhead_tokens()  # system+tools 固定开销, 每轮现量
+        est_now = est_tokens(messages) + overhead
         judge = max(self._last_prompt_tokens, est_now) if self._last_prompt_tokens else est_now
         events: list[tuple] = []
         if judge > shed_trigger:
@@ -479,7 +487,7 @@ class Agent:
             # (全是新鲜输出/已清过)静默跳过
             cleared = drop_intermediate_tool_outputs(messages, self.archive, keep_recent=6)
             if cleared:
-                est_now = est_tokens(messages)
+                est_now = est_tokens(messages) + overhead
                 self.reset_tool_ledger()  # 旧 read 结果被改写, 去重账本同步失效
                 events.append(("shed", cleared, est_now))
         # 摘要压缩判定: shed 发生时 real 含已丢弃内容会高估, 改用 shed 后 est
@@ -487,7 +495,8 @@ class Agent:
         try:
             compressed, tokens, est_before, est_after, stale = maybe_summarize(
                 self.model, messages, prompt_tokens=est_now if events else judge,
-                trigger_tokens=trigger, transcript_path=self.session_path)
+                trigger_tokens=trigger, transcript_path=self.session_path,
+                overhead_tokens=overhead)
         except Exception as e:  # 压缩失败不炸轮次 —— 错误即文本
             if self._interrupt_requested:  # 打断引发的 abort 错误不是摘要故障, 不熔断
                 return events
@@ -499,7 +508,7 @@ class Agent:
         # 保尾区老工具输出瘦身: 摘要只换掉前段, 尾部 keep 条里的老 tool_result
         # 原样躺着一直占窗口 —— 与 shed 同语义(保最近 3 个工具回合), 原文进 archive
         drop_intermediate_tool_outputs(messages, self.archive, keep_recent=6)
-        est_after = est_tokens(messages)
+        est_after = est_tokens(messages) + overhead
         self.reset_tool_ledger()  # 摘要改写掉旧 read 结果, 行为账本(去重 stub)必须同步失效
         # 防抖同口径: est vs est(真实值与 est 差一个 system+tools 的量, 不能混比)
         self._ineffective = self._ineffective + 1 if est_after >= est_before * 0.9 else 0

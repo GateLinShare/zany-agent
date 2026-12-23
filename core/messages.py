@@ -69,18 +69,29 @@ def tool_uses(message: dict) -> list[dict]:
     return [b for b in c if isinstance(b, dict) and b.get("type") == "tool_use"]
 
 
+def est_text_tokens(s: str) -> int:
+    """裸文本 token 粗估: 非 ASCII(中文/全角) 1 字 ≈1 tok, ASCII 4 字符 ≈1 tok。
+    比"总字符/3"准——/3 对中文低估 3 倍(1 汉字就是 1 token), 对 JSON 又略高估。"""
+    if not s:
+        return 0
+    non_ascii = sum(1 for c in s if ord(c) > 127)
+    return non_ascii + (len(s) - non_ascii) // 4
+
+
 def est_tokens(messages: list[dict]) -> int:
-    """粗估 token 数: JSON 长度 / 3(中英混排的经验值,压缩触发用,不求准)。
+    """粗估消息 token 数。不含 system prompt / tools schema 固定开销——
+    那块由 Agent._overhead_tokens() 按 est_text_tokens 另量, 判定与显示
+    统一相加, 否则数字比真实账单低一截, 离水位看着有余量实际没有。
     image 块不计 base64(会虚高几个数量级), 每图按 ~1500 token 估。"""
     total = 0
     for m in messages:
         c = m.get("content")
         if not isinstance(c, list):
-            total += len(json.dumps(m, ensure_ascii=False))
+            total += est_text_tokens(json.dumps(m, ensure_ascii=False))
             continue
         for b in c:
             if isinstance(b, dict) and b.get("type") == "image":
-                total += 4500  # ponytail: 单图固定 1500 token 的 3 倍字符口径
+                total += 1500
             else:
-                total += len(json.dumps(b, ensure_ascii=False))
-    return total // 3
+                total += est_text_tokens(json.dumps(b, ensure_ascii=False))
+    return total
