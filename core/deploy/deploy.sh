@@ -33,7 +33,7 @@ else
   export PATH="$HOME/.local/bin:$PATH"
 fi
 
-# 2/4 依赖: --all-extras(develop 有 feishu/browser extra, master extras 为空=基座, 两分支同口径不会误卸)
+# 2/4 依赖: --all-extras(feishu/browser extra 按需装, extras 为空也不误卸)
 echo "[2/4] uv sync --all-extras"
 uv sync --all-extras
 
@@ -47,13 +47,8 @@ else
   echo "[3/4] 浏览器内核未装(可选): 需要时手动跑 bash install_browser.sh"
 fi
 
-# 4/4 全局命令: 代码路径固定到本 checkout, 调用时的 cwd 即 agent 工作目录。
-# master 装 zany; develop 装 zany-dev(避免 develop 上跑 deploy.sh 把全局 zany 覆盖到 develop 代码)
-if git branch --show-current | grep -q '^develop$'; then
-  CMD=zany-dev
-else
-  CMD=zany
-fi
+# 4/4 全局命令: 代码路径固定到本 checkout, 调用时的 cwd 即 agent 工作目录。装 zany(单分支, 2026-12-23 起 master/develop 合一)
+CMD=zany
 if [ -w /usr/local/bin ] || [ "$(id -u)" = 0 ]; then
   BIN=/usr/local/bin/$CMD
 else

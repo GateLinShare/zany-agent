@@ -38,28 +38,24 @@ core/
 | **空回复重试** | 无 tool_use/无非空 text 即空，不 append 直接重试 3 次；耗尽落哨兵文本收尾。GLM/vLLM 网关偶发吐空 content assistant，不兜底=静默中断 |
 | **打断靠 shutdown** | `ChatModel.abort()` 对 httpx 连接池逐 socket `shutdown(SHUT_RDWR)`——`close(fd)` 唤不醒另一线程阻塞中的 recv（实测 15s 不醒）；覆盖流中 stalled 和等响应头（TTFB，GLM 长上下文首包 40s+）两个卡点。摸的是 httpcore 私有结构，升级 httpcore 后打断失效先查 model.py abort |
 | **task 异步任务簿** | task 子代理是异步派工：工具即时回受理回执，实际跑后台线程（并发 TASK_CONCURRENCY 默认 3，超出排队）；状态真身在 TaskBoard，随会话顶层 `tasks` 键落盘；终态由宿主合成 `<task_result>` user 消息回填续跑（TUI 空闲 tick / turn_finished 链，headless 同理），优先级插话 > task 回填 > cron > goal；主对话 interrupt 经 _interrupt_hooks → abort_all 砸在途子代理流；resume 时遗留 running 标 interrupted；测试 tests/test_subagent_async.py（2026-12-23） |
-| **MCP 快速认输** | pypi 不通环境 uvx 会卡几分钟：probe 15s、工具调用 60s 超时跳过；TUI 先起、MCP 后台补挂（失败服务器每 60s 重试，5 分钟窗口，失败落盘 ~/.zany/mcp-errors.log）；工具名 `mcp__<server>__<tool>` 前缀防跨服务器重名；配置在 `~/.zany/mcp_servers.json`（不入 git，各 checkout 共享）。rea-dispatcher 代码在 develop 仓 `mcp-servers/rea-dispatcher/`（克隆即用，见 docs/mcp-setup.md；develop 独有，master 不收） |
+| **MCP 快速认输** | pypi 不通环境 uvx 会卡几分钟：probe 15s、工具调用 60s 超时跳过；TUI 先起、MCP 后台补挂（失败服务器每 60s 重试，5 分钟窗口，失败落盘 ~/.zany/mcp-errors.log）；工具名 `mcp__<server>__<tool>` 前缀防跨服务器重名；配置在 `~/.zany/mcp_servers.json`（不入 git，各 checkout 共享）。rea-dispatcher 代码在仓内 `mcp-servers/rea-dispatcher/`（随分支合一进 master，见 docs/mcp-setup.md） |
 | **模块名避让** | core/ 下文件名禁止叫 mcp.py、json.py 这类与三方包同名——`python core/tui.py` 直启时 core/ 进 sys.path[0]，会把自己 import 成 SDK（mcp.py 改名 mcp_loader.py 的教训，2026-11-12） |
 | **工具防爆层** | 输出截断 200k 字符保头 40%+尾 60%（错误在头、新输出在尾）、execute 超长全量落盘给路径、ls/read 上限提示带精确值、edit BOM/CRLF 透明；Windows 下 execute 拒绝含换行的命令（cmd /c 只执行首行、其余静默丢弃 → 假阴性，2026-12-21），回提示让模型单行化或落脚本文件；行为熔断账本 `_Ledger` 挂 Tool.ledger，压缩后 `loop.reset_tool_ledger()` 清空——都是提示不是阻断，把"你在循环里"喂给模型 |
 | **goal 模式** | `/goal <目标>` 设目标后宿主自动续跑(codex ext/goal 语义, 不要 judge)。状态真身是 tui 侧 dict, 每轮末尾注入投影 user 消息(压缩免疫); update_goal(complete/blocked/paused) 申报; 预算 GOAL_MAX_TURNS 耗尽转 paused, 打断/异常轮不续。落盘会话 JSON 顶层 `goal` 键; 优先级: 排队用户文本 > cron > goal |
 | **回合侧账 marks** | Thought/tool 计数是运行时局部变量 → 会话文件顶层 `marks=[{at, thought, tools}]`, at=回合结束时消息条数做对齐锚；锚失配(压缩改写后)静默跳过；老会话文件无 marks |
 | **密钥不入库** | `.env` 不进 git，键清单在 `env.example`（新机 `cp env.example .env` 后填密钥） |
 | **TUI 对齐 Claude Code 观感** | 正文/标题 #d4d4d4, markdown 标题白粗体(覆盖点: `rich.themes.DEFAULT.styles` 单例 + `Style.parse()`，改 DEFAULT_STYLES 字典无效)；thinking 折叠 3 行(SHOW_THINKING 开全量)；轮末摘要行 dim。输入区视觉行封顶(终端高-14，只画含光标的尾部窗口)——无标记粘贴(PyCharm/conhost)整段原文进编辑器，帧超屏每键重绘必滚屏=输入框狂闪(2026-11-27)。Win 读键踩坑(getwch 两段扩展键/ctypes restype/ConPTY 喂键诊断)见 docs/troubleshooting.md，`ZANY_TUI_TRACE=路径` 开读键落盘探针 |
-| **插件缝** | `core/plugins/<name>.py` 暴露 `register(workdir)->list[Tool]`，`.env` 的 `ZANY_PLUGINS` 选用、失败降级不崩启动；`ZANY_PLUGINS_RELOAD=1` 每会话重建(先清 pyc)。可选 `attach(agent)` 在 build_agent 后拿引用/挂事件监听(`Agent.listeners`, stream 每事件同步回调, 约定零耗时)。worklog 是首个进 master 的插件(留痕, docs/worklog-plugin.md)；browser/peers/restart 只在 develop，develop 配 `ZANY_PLUGINS=browser,peers,restart,worklog` |
+| **插件缝** | `core/plugins/<name>.py` 暴露 `register(workdir)->list[Tool]`，`.env` 的 `ZANY_PLUGINS` 选用、失败降级不崩启动；`ZANY_PLUGINS_RELOAD=1` 每会话重建(先清 pyc)。可选 `attach(agent)` 在 build_agent 后拿引用/挂事件监听(`Agent.listeners`, stream 每事件同步回调, 约定零耗时)。worklog 是首个进 master 的插件(留痕, docs/worklog-plugin.md)；browser/peers/restart 已随分支合一进 master，本仓配 `ZANY_PLUGINS=peers,restart` |
 | **npm 分发** | PyInstaller onefile 经 npm 裸包 `zany-agent` 分发(平台包 optionalDependencies, codex 同款)；版本单源 pyproject.toml；frozen 路径收口 core/frozen.py(只读 app_root()、可写 data_dir()=~/.zany)；发布走 Actions workflow_dispatch，见 docs/npm-release.md |
 | **风格包** | 常驻行为走 `styles/<name>.md` + `.env` 的 `PROMPT_PACKS` 拼进 SYSTEM_PROMPT(含 task 子代理)——常驻文本不能走 skills 渐进披露，两条通道别混。不做通用 hook 系统，等真实需求再抽 |
 
-git 分支约定（用户定的）：
-- master 提交后 merge 进 develop 再 push 两个分支；develop 自己的提交不反向进 master；
-  develop 独立工作目录 `/data01/tsn/code/tsn_files/zany-agent-develop`，push 完去那边 `git pull --ff-only`。
-- **feishu gateway（gateway/ + docs/feishu-integration.md）只在 develop，master 不加**。
-- 文件归属防漂移：共享核心（core/ eval/ tests/ pyproject.toml docs/architecture.md）**只在 master 改**，
-  develop 靠 merge 拿；develop 独有（gateway/ core/plugins/ docker/ 等）master 不收。
-- pyproject.toml 两分支不同（develop 侧有 feishu extra）：master 动过 pyproject 后 merge 进 develop，
-  必须 `grep feishu pyproject.toml` 确认 extra 还在（被静默吃过一次，网关全起不来）。
-- develop 开工前：`git fetch origin && git log HEAD..origin/master --oneline` 非空先 merge 再干活。
-- filter-branch/历史重写必须 master+develop 同做同推，否则禁止。
-- Windows 侧提交代码前先转 LF（`dos2unix <文件>` 或 `sed -i 's/\r$//'`），
+git 分支约定（2026-12-23 起用户定：master/develop 合一，单分支 master）：
+- 历史线 = 原 develop 内容快进成 master（含 gateway/、feishu extra、browser/peers/restart 插件），
+  develop 分支（bare + GitHub）已删，`/data01/tsn/code/tsn_files/zany-agent-develop` 目录退役（磁盘保留，不再用）。
+- 飞书网关唯一运行位：zany-agent 目录 `./gateway/run.sh start|stop|restart|status`（bot cli_a92ab189f93adcd4，
+  FEISHU_* 配置已并入本目录 .env；bak 目录网关进程已清，勿再起，防双连接分消息）。
+- `zany-dev` 命令已删，`zany` 即唯一入口（deploy.sh 单分支逻辑）。
+- filter-branch/历史重写前先想清楚；Windows 侧提交代码前先转 LF（`dos2unix <文件>` 或 `sed -i 's/\r$//'`），
   避免 CRLF 混入仓库；批量检查 `git diff --check` 报 trailing whitespace 即有 CRLF。
 
 常用命令：
